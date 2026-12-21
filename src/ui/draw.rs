@@ -293,7 +293,7 @@ impl App {
         let name = text::name(self.tree.root.file_name().unwrap_or(self.tree.root.as_os_str()));
         // All three stay visible with their names, however little one of them is.
         let part = |name: String, size: u64, colors| {
-            let columns = width(&name).min(area.width / 4) + 3;
+            let columns = width(&name).min(area.width / 4).max(5) + 4;
             let least = (space.size as f64 * columns as f64 / area.width as f64) as u64;
             Part { name: name.into(), size: size.max(least), stays: 0, colors }
         };

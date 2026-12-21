@@ -79,6 +79,17 @@ fn ground(s: &mut Screen, block: &str) -> Color {
     (0..6).filter_map(find).find(|c| *c != Color::Reset).unwrap()
 }
 
+/// The scanned folder keeps its place on the disk, however small it is.
+#[test]
+fn the_first_strip_names_the_folder() {
+    let mut s = Screen::new("own", false);
+    for width in 40..200 {
+        let text = s.show(width, 24);
+        let strip = text.lines().nth(1).unwrap();
+        assert!(strip.contains("other") && strip.contains("scr") && strip.contains("free") && !strip.contains("more"), "{width}: {strip}");
+    }
+}
+
 /// Red says what goes, wherever the cursor is, until it is gone.
 #[test]
 fn what_goes_is_red() {
