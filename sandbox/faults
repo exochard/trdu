@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Takes each safety check of a delete away, one at a time, and expects a test to fail.
+
+Works on a copy in tmp/, and every test runs in the sandbox. Run it after a change to the
+code that deletes: sandbox/faults [words of one check]
+"""
+import os, re, shutil, subprocess, sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+COPY = REPO / "tmp" / "faults"
+TESTS = ["delete", "delete_random", "screen", "program"]
+FAULTS = [
+    ("the scanned folder is not recognised again", "src/delete.rs", "if (here.dev, here.ino) != (self.dev, self.ino) {", "if false {"),
+    ("no check that it is the same item", "src/delete.rs", "let same = (now.dev, now.ino, now.folder) == tree.identity(item);", "let same = true;"),
+    ("no check between the question and the delete", "src/delete.rs", "if now.id == v.identity =>", "if true =>"),
+    ("no check of files inside a folder", "src/delete.rs", "        self.base.check(self.tree, above, now, item)?;\n        // The question", "        let _ = above;\n        // The question"),
+    ("a file made later passes for the old one", "src/delete.rs", "is_some_and(|since| now.born > since)", "is_some_and(|_| false)"),
+    ("a new hard link goes unnoticed", "src/delete.rs", "let more_names = !now.folder", "let more_names = false"),
+    ("the way to an item is not checked", "src/delete.rs", "!= tree.identity(item) || border != tree.dirs[to as usize].border {", "!= tree.identity(item) && false {"),
+    ("what was to stay goes", "src/delete.rs", "same && !was_to_stay &&", "same && (!was_to_stay || true) &&"),
+    ("mounts inside are not mentioned", "src/delete.rs", "tree.entry(item).is_dir() && tree.reached_from(dir, *i)", "false && tree.reached_from(dir, *i)"),
+    ("the last name goes though it was said to stay", "src/delete.rs", "if now.names == 1 && self.stays", "if false && self.stays"),
+    ("names are not counted again for the question", "src/ui/mod.rs", "let recounted = self.tree.recount(&items);", "let recounted = false;"),
+    ("copies that are gone still keep the data", "src/ui/mod.rs", "let Some(keeper) = self.tree.lost_holder(items) else { return false };", "let Some(keeper) = self.tree.lost_holder(items).filter(|_| false) else { return false };"),
+    ("yes can be chosen unseen", "src/ui/mod.rs", "*yes = self.asked.get() && !*yes,", "*yes = !*yes,"),
+    ("typing ahead answers", "src/ui/run.rs", "            typed_before()?;\n", ""),
+    ("a paste is taken for keys", "src/ui/run.rs", "    execute!(io::stdout(), EnableBracketedPaste)?;\n", "    let _ = EnableBracketedPaste;\n"),
+    ("a long name is cut in the question", "src/ui/draw.rs", "[one] => text::wrap(one, room.saturating_sub(12).max(1)),", "[one] => vec![text::keep_ends(one, room.saturating_sub(12))],"),
+    ("a rescan decides mounts on its own", "src/scan.rs", "Mounts::read(whole, opt.one_mount)", "Mounts::read(if whole.exists() { &path } else { whole }, opt.one_mount)"),
+    ("j answers the question", "src/ui/mod.rs", "KeyCode::Char('h' | 'l') | KeyCode::Left | KeyCode::Right | KeyCode::Tab => *yes", "KeyCode::Char('h' | 'l' | 'j') | KeyCode::Left | KeyCode::Right | KeyCode::Tab => *yes"),
+    ("symlinks on the way are followed", "src/sys.rs", "libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)", "libc::O_PATH | libc::O_DIRECTORY)"),
+    ("mounts are entered", "src/delete.rs", "if from.mount != to.mount {", "if false {"),
+    ("subvolumes are entered", "src/delete.rs", "} else if from.dev != to.dev {", "} else if false {"),
+    ("folders mounted elsewhere are emptied", "src/delete.rs", "self.mounted.get(&(to.dev, to.ino))", "self.mounted.get(&(0, to.ino))"),
+    ("a stop is not heard", "src/delete.rs", "load(Ordering::Relaxed);\n        self.out.stopped\n", "load(Ordering::Relaxed);\n        false\n"),
+    ("yes counts without the question on the screen", "src/ui/mod.rs", "if !self.asked.get() => {}", "if false => {}"),
+    ("Frees counts what stays behind a mount", "src/tree.rs", "if self.dirs[i].apart {", "if false {"),
+]
+
+only = " ".join(sys.argv[1:])
+for name, file, check, _ in FAULTS:
+    if (REPO / file).read_text().count(check) != 1:
+        sys.exit(f"{file} no longer has this once, update sandbox/faults: {check}")
+shutil.rmtree(COPY / "src", ignore_errors=True)
+for part in ["src", "tests", "sandbox", ".cargo"]:
+    # With new dates, or cargo keeps what an interrupted run has built.
+    shutil.copytree(REPO / part, COPY / part, dirs_exist_ok=True, copy_function=shutil.copy)
+for part in ["Cargo.toml", "Cargo.lock"]:
+    shutil.copy(REPO / part, COPY / part)
+
+env = dict(os.environ, CARGO_TARGET_DIR=str(COPY / "target"), TRDU_TEST_ALL="1")
+command = ["cargo", "test", "--no-fail-fast", "--lib"] + [a for t in TESTS for a in ("--test", t)]
+
+
+def failing():
+    ran = subprocess.run(command, cwd=COPY, env=env, capture_output=True, text=True)
+    output = ran.stdout + ran.stderr
+    if re.search(r"^error(\[|: could not compile)", output, re.M):
+        sys.exit(f"does not build: {name}\n{output[-2000:]}")
+    return sorted(set(re.findall(r"^test (\S+) \.\.\. FAILED", output, re.M)))
+
+
+# With every check in place nothing may fail, or a failure below would prove nothing.
+name = "every check in place"
+if failed := failing():
+    sys.exit(f"these fail with every check in place: {', '.join(failed)}")
+missed = 0
+for name, file, check, without in FAULTS:
+    if only not in name:
+        continue
+    path = COPY / file
+    text = path.read_text()
+    path.write_text(text.replace(check, without))
+    failed = failing()
+    path.write_text(text)
+    missed += not failed
+    print("noticed" if failed else "MISSED ", f"{name}: {', '.join(failed)}", flush=True)
+shutil.rmtree(COPY)
+sys.exit(missed > 0)
