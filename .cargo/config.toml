@@ -1,0 +1,3 @@
+# Tests delete files, so cargo starts them where they cannot reach any real ones.
+[target.'cfg(target_os = "linux")']
+runner = "sandbox/enter"

@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Runs a program where it cannot touch real files: sandbox/enter program [arguments]
+#
+# Inside, /sandbox is the only place that can be written. It is a new folder on the disk
+# this repository is on, so clones and subvolumes work, and it is emptied at the end from
+# within the sandbox. The repository is there read-only. The home folder, /etc, /mnt and
+# the network are not there at all. The only right kept is mounting, in a namespace of its
+# own that nothing outside can see.
+#
+# cargo starts every test through this, see .cargo/config.toml. Needs bubblewrap.
+set -euo pipefail
+
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+program=$(realpath "$1")
+shift
+
+# `cargo run` starts trdu through here too, and that is meant for real folders. Everything
+# else goes inside.
+if [[ ${program##*/} == trdu && ${CARGO:-} ]]; then
+  # Without the mark of cargo, so that nothing trdu starts comes this way.
+  exec env -u CARGO "$program" "$@"
+fi
+if ! command -v bwrap > /dev/null; then
+  # A test has a hash at the end of its name, and leaves out what deletes files.
+  if [[ $program =~ -[0-9a-f]{16}$ ]]; then
+    echo "sandbox: bubblewrap is not installed, tests that delete files are left out" >&2
+    exec "$program" "$@"
+  fi
+  echo "sandbox: bubblewrap is not installed" >&2
+  exit 1
+fi
+
+# A closed terminal or ctrl+c ends the program, and the folder is still emptied after it.
+trap : HUP INT TERM
+mkdir -p "$repo/tmp"
+box=$(mktemp -d "$repo/tmp/sandbox.XXXXXX")
+touch "$box/.trdu-sandbox"
+
+# The build may be outside the repository. cargo marks the top of it.
+build=$(dirname "$program")
+while [[ $build != / && ! -e $build/CACHEDIR.TAG ]]; do build=$(dirname "$build"); done
+enter=(
+  bwrap --unshare-all --die-with-parent
+  --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64
+  --proc /proc --dev /dev --tmpfs /tmp --setenv TMPDIR /tmp
+  --ro-bind "$repo" "$repo"
+  --bind "$box" /sandbox --chdir /sandbox
+)
+[[ $build != / && $build != "$repo"/* ]] && enter+=(--ro-bind "$build" "$build")
+# Keeps the terminal only for a program that is used by hand.
+[[ -t 0 && $program == "$repo"/sandbox/* ]] || enter+=(--new-session)
+
+code=0
+"${enter[@]}" unshare --user --mount --map-current-user --keep-caps \
+  setpriv --inh-caps=-all,+sys_admin --ambient-caps=-all,+sys_admin "$program" "$@" || code=$?
+
+trap '' HUP INT TERM
+"${enter[@]}" bash -c 'chmod -R u+rwX /sandbox; find /sandbox -mindepth 1 -delete'
+rmdir "$box"
+exit $code
