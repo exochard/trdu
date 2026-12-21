@@ -94,3 +94,5 @@ which scans with one thread unless told otherwise.
 
 [ncdu](https://dev.yorhel.nl/ncdu) by Yorhel. The keys, the layout of the list and the rules
 for deleting come from there.
+
+trdu is under the [MIT license](LICENSE).

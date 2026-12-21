@@ -3,6 +3,7 @@ name = "trdu"
 version = "0.1.0"
 edition = "2024"
 description = "True disk usage: what files really occupy, on any Linux filesystem"
+license = "MIT"
 
 [dependencies]
 # Reads all keys that are waiting; the default stops after 1 KiB and forgets the rest.
