@@ -1,0 +1,15 @@
+[package]
+name = "trdu"
+version = "0.1.0"
+edition = "2024"
+description = "True disk usage: what files really occupy, on any Linux filesystem"
+
+[dependencies]
+lexopt = "0.3"
+libc = "0.2"
+unicode-width = "0.2"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
