@@ -209,10 +209,17 @@ impl App {
         (who.into_iter().map(|(i, size)| (name(i), size)).collect(), unseen)
     }
 
-    fn refresh_space(&mut self) {
+    /// Looks at the free space again. True if the screen now shows another number.
+    pub(crate) fn space_changed(&mut self) -> bool {
         use std::os::unix::ffi::OsStrExt;
         let path = std::ffi::CString::new(self.tree.root.as_os_str().as_bytes()).ok();
-        self.space = path.and_then(|p| crate::sys::space(&p));
+        let new = path.and_then(|p| crate::sys::space(&p));
+        let old = std::mem::replace(&mut self.space, new);
+        old.map(|s| text::size(s.free)) != new.map(|s| text::size(s.free))
+    }
+
+    fn refresh_space(&mut self) {
+        self.space_changed();
         self.here = self.tree.on_filesystem(self.tree.dirs[ROOT as usize].filesystem).0;
     }
 

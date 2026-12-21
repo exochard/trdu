@@ -75,7 +75,13 @@ fn browse(terminal: &mut DefaultTerminal, path: &Path, opt: &Options, read_only:
             continue;
         }
         let asked = app.asks();
-        let action = match next_event()? {
+        // btrfs gives deleted space back some seconds later.
+        while !pending(Duration::from_secs(1))? {
+            if app.space_changed() {
+                terminal.draw(|f| app.draw(f))?;
+            }
+        }
+        let action = match event::read()? {
             Event::Key(k) if k.kind != KeyEventKind::Release => app.key(k),
             Event::Paste(text) => {
                 app.paste(&text);
@@ -118,11 +124,6 @@ fn pending(time: Duration) -> io::Result<bool> {
     }
     sys::wait_for_key(time)?;
     event::poll(GLANCE)
-}
-
-fn next_event() -> io::Result<Event> {
-    while !pending(Duration::from_secs(1))? {}
-    event::read()
 }
 
 /// Keys pressed so far. Waits up to `wait` for the first one.

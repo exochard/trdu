@@ -208,6 +208,29 @@ fn a_closed_terminal_ends_it() {
 /// Keys that were on their way before the question came do not answer it, and the keys
 /// that move in the list do not move to `yes`.
 #[test]
+fn free_space_is_kept_up_to_date() {
+    let Some(r) = samples("space") else { return };
+    // What earlier tests deleted comes back before, not during this one.
+    let folder = File::open(&r).unwrap();
+    assert_eq!(unsafe { libc::syncfs(folder.as_raw_fd()) }, 0);
+    let mut t = Terminal::open(&["-r"], &r.join("scan"), false);
+    t.wait_for("first");
+    std::thread::sleep(Duration::from_millis(300));
+    t.press("");
+    // Enough to change the number wherever the unit is GiB, without writing any of it.
+    let big = File::create(r.join("outside/big")).unwrap();
+    assert_eq!(unsafe { libc::posix_fallocate(big.as_raw_fd(), 0, 1 << 30) }, 0);
+    assert_eq!(unsafe { libc::syncfs(big.as_raw_fd()) }, 0);
+    let start = Instant::now();
+    while t.seen.lock().unwrap().is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(5), "nothing was drawn");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(t);
+    fs::remove_dir_all(r).unwrap();
+}
+
+#[test]
 fn a_long_paste_leaves_no_answer_behind() {
     let Some(r) = samples("paste") else { return };
     let kib = "x".repeat(1100);
