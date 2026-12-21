@@ -89,6 +89,8 @@ which scans with one thread unless told otherwise.
 - btrfs tells the compressed size of a file only to root, so compressed files count in full
   and carry a `≤`.
 - trdu does not use root rights yet, so sizes that need them stay a `≤` or a `≥`.
+- Sizes are from the last scan. If files were copied, moved or removed since, **Frees** can be
+  too high until you scan the whole folder again.
 
 ## Credits
 
