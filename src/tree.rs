@@ -222,6 +222,18 @@ impl Tree {
         !self.shared.is_empty()
     }
 
+    /// The entry of `dir` at `next` or after it that is still there. Moves `next` past it.
+    pub(crate) fn next_entry(&self, dir: u32, next: &mut u32) -> Option<(Item, Entry)> {
+        let entries = self.entries(dir);
+        while let Some(e) = entries.get(*next as usize) {
+            *next += 1;
+            if !e.has(flag::GONE) {
+                return Some((Item { dir, at: *next - 1 }, *e));
+            }
+        }
+        None
+    }
+
     /// Device and inode number of an item when it was scanned, and whether it was a folder.
     pub fn identity(&self, i: Item) -> (u64, u64, bool) {
         let e = self.entry(i);
@@ -233,6 +245,24 @@ impl Tree {
 
     pub fn identity_of_root(&self) -> (u64, u64) {
         (self.dirs[ROOT as usize].dev, self.dirs[ROOT as usize].ino)
+    }
+
+    /// When this item was known to be what it is, unless it came from the future.
+    pub(crate) fn listed(&self, i: Item) -> Option<i128> {
+        let e = self.entry(i);
+        let dir = if e.is_dir() { e.dir } else { i.dir };
+        (!e.has(flag::AHEAD)).then(|| self.dirs[dir as usize].since)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flag(&mut self, i: Item, flag: u16) {
+        let d = self.dirs[i.dir as usize];
+        self.segments[d.segment as usize].entries[(d.first + i.at) as usize].flags |= flag;
+    }
+
+    /// Names each hard-linked file had, by each of its names.
+    pub(crate) fn link_counts(&self) -> HashMap<Item, u32> {
+        self.links.iter().map(|l| (l.item, l.names)).collect()
     }
 
     /// Notes the folders that stay when a folder above them is deleted. True if that is
@@ -248,6 +278,27 @@ impl Tree {
             self.settle();
         }
         changed
+    }
+
+    /// Files that are one of these, by device and inode number.
+    pub(crate) fn files_among<'a>(&'a self, wanted: &'a HashSet<(u64, u64)>) -> impl Iterator<Item = Item> + 'a {
+        let dirs = (0..self.dirs.len() as u32).filter(|d| !wanted.is_empty() && !self.dirs[*d as usize].gone);
+        dirs.flat_map(move |d| {
+            let dev = self.dirs[d as usize].dev;
+            self.children(d).filter(move |(_, e)| !e.is_dir() && wanted.contains(&(dev, e.ino))).map(|(i, _)| i)
+        })
+    }
+
+    /// Would a delete of folder `dir` reach this item?
+    pub(crate) fn reached_from(&self, dir: u32, i: Item) -> bool {
+        let mut at = i.dir;
+        while at != dir {
+            if at == ROOT || self.dirs[at as usize].apart {
+                return false;
+            }
+            at = self.dirs[at as usize].parent;
+        }
+        true
     }
 
     /// The folder itself, or the nearest one above it that was not deleted.
@@ -603,6 +654,20 @@ impl Tree {
             self.settle();
         }
         changed
+    }
+
+    /// Hard-linked files that lose names with these items, but not the last one.
+    pub(crate) fn kept_by_a_name(&self, items: impl Iterator<Item = Item>) -> HashSet<(u64, u64)> {
+        let files: HashSet<Item> = items.collect();
+        let going = self.going(&files.iter().map(|i| self.entry(*i).dir).filter(|d| *d != NOT_A_DIR).collect());
+        let mut left: HashMap<(u64, u64), (u32, bool)> = HashMap::new();
+        for l in &self.links {
+            let (names, touched) = left.entry((l.dev, l.ino)).or_insert((l.names, false));
+            if going[l.item.dir as usize] || files.contains(&l.item) {
+                (*names, *touched) = (names.saturating_sub(1), true);
+            }
+        }
+        left.into_iter().filter(|(_, (names, touched))| *names > 0 && *touched).map(|(id, _)| id).collect()
     }
 
     fn recount_where(&mut self, which: impl Fn(&Link) -> bool) -> bool {
