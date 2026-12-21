@@ -5,8 +5,11 @@ edition = "2024"
 description = "True disk usage: what files really occupy, on any Linux filesystem"
 
 [dependencies]
+# Reads all keys that are waiting; the default stops after 1 KiB and forgets the rest.
+crossterm = { version = "0.29", features = ["use-dev-tty"] }
 lexopt = "0.3"
 libc = "0.2"
+ratatui = "0.30"
 unicode-width = "0.2"
 
 [profile.release]

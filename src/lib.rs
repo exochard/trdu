@@ -2,9 +2,11 @@
 //! whatever the filesystem.
 
 pub mod delete;
+pub mod filter;
 pub mod mounts;
 pub mod scan;
 pub mod sys;
 pub mod text;
 pub mod tree;
+pub mod ui;
 pub mod volume;

@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Opens trdu on a folder of samples with deleting on. Nothing outside can be touched.
+set -euo pipefail
+
+if [[ ! -e /sandbox/.trdu-sandbox ]]; then
+  cd "$(dirname "${BASH_SOURCE[0]}")/.."
+  cargo build --release
+  exec sandbox/enter sandbox/play "$(realpath "${CARGO_TARGET_DIR:-target}/release/trdu")" "$@"
+fi
+
+trdu=$1
+shift
+noise() { head -c "$1" /dev/urandom; }
+
+mkdir -p outside home/{videos/raw,photos/{2025,2026},cache/thumbs,project/{src,target},locked/inside,mounted}
+echo "must survive" > outside/keep.txt
+cd home
+noise 40M > videos/raw/holiday.mov
+cp --reflink=auto videos/raw/holiday.mov videos/holiday-cut.mov
+for n in 1 2 3; do noise 3M > photos/2025/$n.jpg; noise 5M > photos/2026/$n.jpg; done
+ln photos/2026/1.jpg photos/best.jpg
+for n in {1..300}; do noise 20K > cache/thumbs/$n.db; done
+noise 12M > project/target/program
+noise 60K > project/src/main.c
+ln -s ../outside link-to-outside
+noise 1M > locked/inside/file
+chmod 500 locked/inside
+noise 2M > $'odd\nname'
+mount -t tmpfs none mounted 2> /dev/null && noise 4M > mounted/file || true
+btrfs subvolume create subvolume &> /dev/null && noise 6M > subvolume/file || true
+sync -f .
+
+"$trdu" "$@" /sandbox/home || true
+if [[ $(find /sandbox/outside -printf '%P\n' | sort | tr -d '\n') == keep.txt && $(< /sandbox/outside/keep.txt) == "must survive" ]]; then
+  echo "outside/ is untouched"
+else
+  echo "outside/ WAS CHANGED"
+  exit 1
+fi

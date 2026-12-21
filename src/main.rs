@@ -13,6 +13,7 @@ const HELP: &str = "\
 Usage: trdu [options] [folder]
 
   -x, --one-file-system  do not enter other mounts
+  -r, --read-only        no delete; -rr: no shell either
   -p, --plain            print a list and exit
   -n, --lines <n>        length of that list (default 20)
       --no-shared        count shared data every time, as du does (faster)
@@ -20,20 +21,27 @@ Usage: trdu [options] [folder]
   -h, --help
   -V, --version";
 
+/// Deleting is on only in the sandbox for now, see `sandbox/play`.
+fn delete_is_on() -> bool {
+    std::path::Path::new("/sandbox/.trdu-sandbox").exists()
+}
+
 struct Args {
     path: PathBuf,
     lines: usize,
+    plain: bool,
+    read_only: u8,
     scan: Options,
 }
 
 fn args() -> Result<Option<Args>, lexopt::Error> {
-    let mut a = Args { path: ".".into(), lines: 20, scan: Options::default() };
+    let mut a = Args { path: ".".into(), lines: 20, plain: false, read_only: 0, scan: Options::default() };
     let mut p = lexopt::Parser::from_env();
     while let Some(arg) = p.next()? {
         match arg {
-            // The only output so far.
-            Short('p') | Long("plain") => {}
-            Short('n') | Long("lines") => a.lines = p.value()?.parse()?,
+            Short('p') | Long("plain") => a.plain = true,
+            Short('n') | Long("lines") => (a.lines, a.plain) = (p.value()?.parse()?, true),
+            Short('r') | Long("read-only") => a.read_only = a.read_only.saturating_add(1),
             Short('x') | Long("one-file-system") => a.scan.one_mount = true,
             Long("no-shared") => a.scan.extents = false,
             Short('j') | Long("threads") => a.scan.threads = p.value()?.parse()?,
@@ -42,7 +50,7 @@ fn args() -> Result<Option<Args>, lexopt::Error> {
                 return Ok(None);
             }
             Short('V') | Long("version") => {
-                println!("trdu {}", env!("CARGO_PKG_VERSION"));
+                println!("trdu {}\nKeys and rules for deleting from ncdu by Yorhel, https://dev.yorhel.nl/ncdu", env!("CARGO_PKG_VERSION"));
                 return Ok(None);
             }
             Value(v) => a.path = v.into(),
@@ -61,7 +69,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match print(&a) {
+    let screen = std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
+    let done = if a.plain || !screen { print(&a) } else { trdu::ui::run(&a.path, &a.scan, if delete_is_on() { a.read_only } else { a.read_only.max(1) }) };
+    match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             // Not `eprintln`, which panics when the terminal is gone.
