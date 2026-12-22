@@ -291,7 +291,7 @@ impl App {
         let head = if taken + 2 <= free { 2 } else { 0 };
         let title = match victims {
             _ if self.shelf.is_some() => self.asked_in_trash(victims).unwrap_or_default(),
-            [one] if text::width(&name(one)) + 21 <= area.width as usize => format!("Delete {}?", name(one)),
+            [one] if text::width(&name(one).0) + 21 <= area.width as usize => format!("Delete {}?", name(one).0),
             [_] => "Delete 1 item?".into(),
             _ => format!("Delete {} items?", text::exact(victims.len() as u64)),
         };

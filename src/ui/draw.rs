@@ -822,11 +822,12 @@ impl App {
         }
     }
 
-    /// An item in a question, named from the folder `from`.
-    pub(super) fn asked_name(&self, v: &Victim, from: u32) -> String {
+    /// An item in a question, named from the folder `from`, and when it went if two in the trash
+    /// have that name.
+    pub(super) fn asked_name(&self, v: &Victim, from: u32) -> (String, String) {
         let slash = if self.tree.entry(v.item).is_dir() { "/" } else { "" };
         let when = self.shelf.as_ref().map_or(String::new(), |shelf| shelf.when(v.item, true));
-        format!("{}{slash}{when}", self.path_from(from, v.item))
+        (format!("{}{slash}", self.path_from(from, v.item)), when)
     }
 
     /// What is asked about things in the trash.
@@ -842,8 +843,8 @@ impl App {
 
     /// Asks before a delete. An answer counts only while every line of this is on the screen.
     fn question(&self, buf: &mut Buffer, area: Rect, victims: &[Victim], sum: &Together, choice: Chosen, rest: &Rest) {
-        let paths: Vec<String> = victims.iter().map(|v| self.asked_name(v, ROOT)).collect();
-        let longest = paths.iter().take(8).map(|p| width(p)).max().unwrap_or(0);
+        let paths: Vec<(String, String)> = victims.iter().map(|v| self.asked_name(v, ROOT)).collect();
+        let longest = paths.iter().take(8).map(|(path, when)| width(path) + width(when)).max().unwrap_or(0);
         let columns = (longest + 16).clamp(64, 110).min(area.width);
         let room = columns.saturating_sub(4) as usize;
         let answer = self.answer(sum, rest, choice, room);
@@ -878,7 +879,7 @@ impl App {
             return;
         }
         let title = self.asked_in_trash(victims).unwrap_or_else(|| match &paths[..] {
-            [one] => format!("Delete {}?", text::keep_ends(one, room.saturating_sub(24))),
+            [(one, _)] => format!("Delete {}?", text::keep_ends(one, room.saturating_sub(24))),
             _ => format!("Delete {} items?", text::exact(victims.len() as u64)),
         });
         self.asked.set(true);

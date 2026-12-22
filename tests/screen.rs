@@ -1123,6 +1123,41 @@ fn the_question_knows_what_is_in_the_trash_already() {
     }
 }
 
+/// Of two from the same place the question has the names and the dates, however narrow it is.
+#[test]
+fn a_folder_that_went_twice_is_named_in_the_question() {
+    if !common::sandboxed() {
+        return;
+    }
+    let mut s = Screen::new("went-twice", false);
+    let (name, trash) = ("renders-of-the-final-cut-take-two", s.root.with_extension("data").join("Trash"));
+    for n in 1..=2 {
+        fs::create_dir_all(trash.join("info")).unwrap();
+        fs::create_dir_all(trash.join(format!("files/{name}.{n}"))).unwrap();
+        fs::write(trash.join(format!("files/{name}.{n}/f")), vec![7; 900 << 10]).unwrap();
+        fs::write(trash.join(format!("info/{name}.{n}.trashinfo")), format!("[Trash Info]\nPath={}\nDeletionDate=2026-12-0{n}T10:07:33\n", s.root.join("some/more/folders").join(name).display())).unwrap();
+    }
+    for simple in [true, false] {
+        let mut t = Screen { app: s.trash(), root: PathBuf::from("/nothing"), size: (80, 14) };
+        t.app.show_simple(simple);
+        s.app.show_simple(simple);
+        t.press("e");
+        let mut asked = 0;
+        for (width, height) in (56..=140).step_by(4).flat_map(|w| [10, 12, 14, 30].map(|h| (w, h))) {
+            let text = t.show(width, height);
+            if !text.contains("  delete  ") {
+                continue;
+            }
+            asked += 1;
+            // Long names go on in the next line.
+            let said: String = text.replace("900.0 KiB", "").chars().filter(|c| !c.is_whitespace() && *c != '"').collect();
+            let shown = if text.contains("and 1 more") { 1 } else { 2 };
+            assert_eq!((said.matches("take-two/").count(), said.matches("2026-12-0").count()), (shown, shown), "{width}x{height}\n{text}");
+        }
+        assert!(asked > 60, "{asked}");
+    }
+}
+
 /// Something changed at the last moment, and something new had its place already.
 #[test]
 fn what_could_not_be_moved_back_is_said_and_can_be_undone() {

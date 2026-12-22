@@ -1,6 +1,6 @@
 //! How sizes, counts, dates and names are written.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 
@@ -179,16 +179,26 @@ pub fn wrap(mut s: &str, columns: usize) -> Vec<String> {
 
 /// Names of what is asked about: all in full if there are `room` lines for that, or each on one
 /// line. The only one is always there in full, on as many lines as that takes, and so are those
-/// that would look the same.
-pub fn in_full(names: &[String], columns: usize, room: usize, shorten: impl Fn(&str, usize) -> String) -> Vec<Vec<String>> {
-    let whole: Vec<Vec<String>> = names.iter().take(room + 1).map(|name| wrap(name, columns)).collect();
+/// that would look the same. With each name comes what tells it from another one at the same place.
+pub fn in_full(names: &[(String, String)], columns: usize, room: usize, shorten: impl Fn(&str, usize) -> String) -> Vec<Vec<String>> {
+    // The name is not shortened for the sake of the other, which gets a line of its own instead.
+    let with = |mut lines: Vec<String>, end: &str| {
+        match lines.last_mut() {
+            Some(last) if end.is_empty() || width(last) + width(end) <= columns => last.push_str(end),
+            _ => lines.push(end.to_owned()),
+        }
+        lines
+    };
+    let whole: Vec<Vec<String>> = names.iter().take(room + 1).map(|(name, end)| with(wrap(name, columns), end)).collect();
     if whole.len() == names.len() && whole.iter().map(Vec::len).sum::<usize>() <= room {
         return whole;
     }
-    let short: Vec<String> = names.iter().map(|name| shorten(name, columns)).collect();
-    let mut alike = HashMap::new();
-    short.iter().for_each(|name| *alike.entry(name).or_insert(0) += 1);
-    let lines = |(name, short): (&String, &String)| if names.len() == 1 || alike[short] > 1 { wrap(name, columns) } else { vec![short.clone()] };
+    let short: Vec<String> = names.iter().map(|(name, _)| shorten(name, columns)).collect();
+    let mut alike: HashMap<&String, HashSet<&String>> = HashMap::new();
+    for (short, (name, _)) in short.iter().zip(names) {
+        alike.entry(short).or_default().insert(name);
+    }
+    let lines = |((name, end), short): (&(String, String), &String)| with(if names.len() == 1 || alike[short].len() > 1 { wrap(name, columns) } else { vec![short.clone()] }, end);
     names.iter().zip(&short).map(lines).collect()
 }
 
@@ -297,12 +307,18 @@ mod tests {
         assert_eq!((width("لا"), wrap("لالا.mov", 4)), (2, vec!["لالا".to_owned(), ".mov".to_owned()]));
         // A folder keeps its name too.
         assert_eq!(keep_ends("projects-from-the-old-laptop/photos-original/", 24), "…laptop/photos-original/");
+        let alone = |names: &[String]| names.iter().map(|n| (n.clone(), String::new())).collect::<Vec<_>>();
         let alike = ["backup-of-database-2024-01-15.tar.gz", "backup-of-database-2024-02-15.tar.gz", "other"].map(String::from);
-        let shown = in_full(&alike, 23, 0, keep_both);
+        let shown = in_full(&alone(&alike), 23, 0, keep_both);
         assert_eq!(shown[2], ["other"]);
         assert_eq!((shown[0].concat(), shown[1].concat()), (alike[0].clone(), alike[1].clone()));
         let long = ["the-first-of-two-long-names.txt", "another-long-name-here.txt"].map(String::from);
-        assert_eq!(in_full(&long, 20, 4, keep_both).iter().map(|n| n.concat()).collect::<Vec<_>>(), long);
-        assert_eq!(in_full(&long, 20, 3, keep_both), long.each_ref().map(|n| vec![keep_both(n, 20)]));
+        assert_eq!(in_full(&alone(&long), 20, 4, keep_both).iter().map(|n| n.concat()).collect::<Vec<_>>(), long);
+        assert_eq!(in_full(&alone(&long), 20, 3, keep_both), long.each_ref().map(|n| vec![keep_both(n, 20)]));
+        // A date takes nothing away from the name.
+        let twins = ["  12-20 09:14", "  12-21 10:20"].map(|date| ("one/two/three/final-cut/".to_owned(), date.to_owned()));
+        assert_eq!(in_full(&twins, 24, 0, keep_ends)[0], ["one/two/three/final-cut/", "  12-20 09:14"]);
+        assert_eq!(in_full(&twins, 20, 0, keep_ends)[1], ["one/two/…/final-cut/", "  12-21 10:20"]);
+        assert_eq!(in_full(&twins, 40, 0, keep_ends)[1], ["one/two/three/final-cut/  12-21 10:20"]);
     }
 }
