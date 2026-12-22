@@ -15,6 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// Longer than anything takes on a busy machine.
+const LONG: Duration = Duration::from_secs(20);
+
 struct Terminal {
     keys: Option<File>,
     seen: Arc<Mutex<Vec<u8>>>,
@@ -102,15 +105,43 @@ impl Terminal {
     }
     /// Waits for one word: the program sends only what changed, so spaces are skipped.
     fn wait_for(&self, word: &str) {
+        self.wait_for_one(&[word]);
+    }
+    /// The same for the first of these words. Returns which.
+    fn wait_for_one(&self, words: &[&str]) -> usize {
         let start = Instant::now();
-        while !String::from_utf8_lossy(&self.seen.lock().unwrap()).contains(word) {
-            assert!(start.elapsed() < Duration::from_secs(5), "{word:?} never came: {}", String::from_utf8_lossy(&self.seen.lock().unwrap()));
+        loop {
+            let seen = String::from_utf8_lossy(&self.seen.lock().unwrap()).into_owned();
+            if let Some(n) = words.iter().position(|word| seen.contains(word)) {
+                return n;
+            }
+            assert!(start.elapsed() < LONG, "{words:?} never came: {seen}");
             std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    /// Waits until the program waits for keys, however busy the machine is. What is typed sooner
+    /// after a question came up is no answer to it.
+    fn idle(&self) {
+        let (status, start) = (format!("/proc/{}/status", self.program.id()), Instant::now());
+        let (mut slept, mut since, mut first) = (0, Instant::now(), None);
+        // Its short waits are of up to 80 ms, and few when a question comes up. While it asks about
+        // an error it has no longer ones.
+        while since.elapsed() < Duration::from_millis(120) && slept < first.unwrap_or(slept) + 12 {
+            assert!(start.elapsed() < LONG, "it never waits for keys");
+            std::thread::sleep(Duration::from_millis(5));
+            let status = fs::read_to_string(&status).unwrap_or_default();
+            let field = |name: &str| status.lines().find_map(|l| l.strip_prefix(name)).unwrap_or_default().trim().to_owned();
+            // How often it went to sleep. Between two equal numbers it did nothing.
+            let sleeps: u64 = field("voluntary_ctxt_switches:").parse().unwrap_or(0);
+            if sleeps != slept || !field("State:").starts_with('S') {
+                (slept, since) = (sleeps, Instant::now());
+            }
+            first.get_or_insert(sleeps);
         }
     }
     fn ends(&mut self) -> bool {
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(5) {
+        while start.elapsed() < LONG {
             if self.program.try_wait().unwrap().is_some() {
                 return true;
             }
@@ -148,18 +179,14 @@ fn in_both_views(name: &str, test: impl Fn(&str, &Path) + Sync) {
 fn keys_delete_one_item_after_a_yes() {
     in_both_views("keys", |view, r| {
         let mut t = Terminal::open(&[view], &r.join("scan"), false);
-        t.wait_for("first");
+        t.wait_for("help");
         t.press("d");
         t.wait_for("yes");
-        // Sooner it would count as typed before the question.
-        std::thread::sleep(Duration::from_millis(100));
-        t.press("\r");
-        std::thread::sleep(Duration::from_millis(50));
-        t.press("d");
+        answer(&mut t, "\r");
+        answer(&mut t, "d");
         t.wait_for("yes");
         assert!(r.join("scan/first/1").exists(), "no is chosen at first");
-        std::thread::sleep(Duration::from_millis(100));
-        t.press("l\r");
+        answer(&mut t, "l\r");
         t.wait_for("Deleted");
         assert!(!r.join("scan/first").exists() && r.join("scan/second/y").exists() && r.join("scan/third").exists());
         t.press("q");
@@ -174,21 +201,20 @@ fn an_error_waits_for_an_answer() {
         fs::set_permissions(&shut, fs::Permissions::from_mode(0o500)).unwrap();
         for (keys, y_stays) in [("\r", None), ("l\r", Some(false))] {
             let mut t = Terminal::open(&[view], &r.join("scan"), false);
-            t.wait_for("second");
+            t.wait_for("help");
             t.press("jd");
             t.wait_for("yes");
-            std::thread::sleep(Duration::from_millis(150));
-            t.press("l\r");
+            answer(&mut t, "l\r");
             t.wait_for("denied");
             // `y` may come before or after `shut`; after the question nothing moves.
             let y_was_there = y.exists();
-            std::thread::sleep(Duration::from_millis(100));
+            t.idle();
             // Too small for the choices: only stop is left, so these keys do nothing.
             t.resize(20, 30);
-            t.press("ll\r");
-            std::thread::sleep(Duration::from_millis(100));
+            answer(&mut t, "ll\r");
+            t.idle();
             t.resize(100, 30);
-            std::thread::sleep(Duration::from_millis(200));
+            t.idle();
             assert_eq!(y.exists(), y_was_there, "it goes on while the question is open");
             t.press(keys);
             t.wait_for("eleted");
@@ -206,7 +232,7 @@ fn read_only_deletes_nothing() {
     in_both_views("readonly", |view, r| {
         for args in [&[view, "-r"][..], &[view, "-rr"], &["-r", view, "-r"]] {
             let mut t = Terminal::open(args, &r.join("scan"), false);
-            t.wait_for("first");
+            t.wait_for("help");
             t.press("d");
             t.wait_for("Read-only");
             t.press("y\rl\r");
@@ -224,7 +250,7 @@ fn a_closed_terminal_ends_it() {
     in_both_views("closed", |view, r| {
         for deaf in [false, true] {
             let mut t = Terminal::open(&[view], &r.join("scan"), deaf);
-            t.wait_for("first");
+            t.wait_for("help");
             t.press("d");
             t.wait_for("yes");
             t.hang_up();
@@ -245,7 +271,7 @@ fn free_space_is_kept_up_to_date() {
         let folder = File::open(r).unwrap();
         assert_eq!(unsafe { libc::syncfs(folder.as_raw_fd()) }, 0);
         let mut t = Terminal::open(&[view, "-r"], &r.join("scan"), false);
-        t.wait_for("first");
+        t.wait_for("help");
         std::thread::sleep(Duration::from_millis(300));
         t.press("");
         let big = File::create(r.join("outside/big")).unwrap();
@@ -271,22 +297,20 @@ fn a_long_paste_leaves_no_answer_behind() {
         for (paste, key) in [(format!("d{kib}y\r"), "n"), (format!("d{kib}{kib}{kib}{kib}{kib}l\r"), "j"), (format!("d\x1b[200~{kib}y\r\x1b[201~"), "\r")] {
             let mut t = Terminal::open(&[view], &r.join("scan"), false);
             t.wait_for("\x1b[?2004h");
-            t.wait_for("first");
+            t.wait_for("help");
             t.press(&paste);
             t.wait_for("yes");
-            std::thread::sleep(Duration::from_millis(200));
-            t.press(key);
-            std::thread::sleep(Duration::from_millis(200));
+            answer(&mut t, key);
+            t.idle();
             assert!(r.join("scan/first/1").exists() && r.join("scan/second/y").exists(), "{key:?}");
         }
         // Pasted while the question is open: still no answer.
         let mut t = Terminal::open(&[view], &r.join("scan"), false);
-        t.wait_for("first");
+        t.wait_for("help");
         t.press("d");
         t.wait_for("yes");
-        std::thread::sleep(Duration::from_millis(100));
-        t.press("\x1b[200~y\r\x1b[201~");
-        std::thread::sleep(Duration::from_millis(200));
+        answer(&mut t, "\x1b[200~y\r\x1b[201~");
+        t.idle();
         assert!(r.join("scan/first/1").exists());
     });
 }
@@ -297,7 +321,7 @@ fn a_long_paste_leaves_no_answer_behind() {
 fn keys_typed_before_a_far_terminal_shows_the_question_do_not_answer() {
     in_both_views("far", |view, r| {
         let mut t = Terminal::open(&[view], &r.join("scan"), false);
-        t.wait_for("first");
+        t.wait_for("help");
         t.far.store(500, Ordering::Relaxed);
         t.press("d");
         std::thread::sleep(Duration::from_millis(250));
@@ -316,7 +340,7 @@ fn keys_typed_before_a_far_terminal_shows_the_question_do_not_answer() {
 fn a_late_answer_does_not_count_for_the_next_question() {
     in_both_views("late", |view, r| {
         let mut t = Terminal::open(&[view], &r.join("scan"), false);
-        t.wait_for("first");
+        t.wait_for("help");
         t.far.store(2500, Ordering::Relaxed);
         t.press("d");
         std::thread::sleep(Duration::from_millis(2200));
@@ -338,7 +362,7 @@ fn a_late_answer_does_not_count_for_the_next_question() {
 fn a_question_that_comes_into_view_later_is_no_older_than_that() {
     in_both_views("grown", |view, r| {
         let mut t = Terminal::open(&[view], &r.join("scan"), false);
-        t.wait_for("first");
+        t.wait_for("help");
         t.resize(38, 30);
         t.press("d");
         std::thread::sleep(Duration::from_millis(200));
@@ -358,16 +382,15 @@ fn what_the_question_cuts_in_two_is_no_answer() {
     in_both_views("cut", |view, r| {
         for (start, end) in [("d\x1b[200~hello", " world\r\x1b[201~"), ("d\x1b[", "B"), ("d\x1b[200~l\r", "l\r\x1b[201~l\r")] {
             let mut t = Terminal::open(&[view], &r.join("scan"), false);
-            t.wait_for("first");
+            t.wait_for("help");
             t.far.store(100, Ordering::Relaxed);
             t.typed.lock().unwrap().extend(end.bytes());
             t.press(start);
             t.wait_for("yes");
-            std::thread::sleep(Duration::from_millis(300));
+            t.idle();
             assert!(r.join("scan/first/1").exists(), "{end:?}");
             t.press("n");
-            std::thread::sleep(Duration::from_millis(100));
-            t.press("q");
+            answer(&mut t, "q");
             assert!(t.ends(), "it does not hear any key after {end:?}");
         }
     });
@@ -378,7 +401,7 @@ fn what_the_question_cuts_in_two_is_no_answer() {
 fn a_terminal_that_does_not_answer_can_delete() {
     in_both_views("mute", |view, r| {
         let mut t = Terminal::open(&[view], &r.join("scan"), false);
-        t.wait_for("first");
+        t.wait_for("help");
         t.far.store(60_000, Ordering::Relaxed);
         t.press("d");
         std::thread::sleep(Duration::from_millis(2300));
@@ -401,7 +424,7 @@ fn keys_that_keep_coming_do_not_answer() {
                 break;
             }
             let mut t = Terminal::open(&[view], &r.join("scan"), false);
-            t.wait_for("first");
+            t.wait_for("help");
             t.press("d");
             let (mut last, mut longest) = (Instant::now(), Duration::ZERO);
             for key in "l\r".repeat(60).chars() {
@@ -428,15 +451,22 @@ fn typing_ahead_deletes_nothing() {
     in_both_views("ahead", |view, r| {
         for keys in ["dj\r", "dk\r", "d\x1b[B\r", "dl\r", "dy\r", "d\t\r"] {
             let mut t = Terminal::open(&[view], &r.join("scan"), false);
-            t.wait_for("first");
+            t.wait_for("help");
             t.press(keys);
-            std::thread::sleep(Duration::from_millis(300));
+            t.wait_for("yes");
+            t.idle();
             assert!(r.join("scan/first/1").exists() && r.join("scan/second/y").exists(), "{keys:?}");
             t.press("j\r");
-            std::thread::sleep(Duration::from_millis(100));
+            t.idle();
             assert!(r.join("scan/first/1").exists(), "{keys:?}");
         }
     });
+}
+
+/// Presses keys once the program waits for them.
+fn answer(t: &mut Terminal, keys: &str) {
+    t.idle();
+    t.press(keys);
 }
 
 /// The first start is simple. After that the view used last comes back, unless an option names

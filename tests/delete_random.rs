@@ -5,6 +5,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 
@@ -62,6 +63,12 @@ fn fill(root: &Path, outside: &Path, d: &mut Dice) {
             }
         }
     }
+}
+
+/// btrfs counts a small file twice for a moment while it writes it out. Two scans can only be
+/// compared if that is over.
+fn write_out(folder: &Path) {
+    unsafe { libc::syncfs(fs::File::open(folder).unwrap().as_raw_fd()) };
 }
 
 /// Changes one thing, as another program could between the scan and the delete.
@@ -153,6 +160,9 @@ fn rounds(numbers: std::ops::Range<u64>) {
         }
         fill(&outside, &spare, d);
         fill(&root, &outside, d);
+        if round % 3 == 0 {
+            write_out(&root);
+        }
 
         let mut tree = scan(&root, &options, &Default::default()).unwrap();
         let (scanned, everything) = (names(&root), names(&top));

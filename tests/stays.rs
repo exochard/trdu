@@ -345,30 +345,44 @@ fn a_file_swapped_during_the_last_look_stays() {
     let Some(r) = common::place_to_delete("stays-swap") else { return };
     // Another file takes its name, or another name is given to it: then nothing is freed.
     for swap in [true, false] {
-        let r = r.join(swap.to_string());
-        let kept = file(r.join("keep/it"), 4 * MIB);
-        let clone = copy(&kept, r.join("clone"));
-        fs::write(r.join("precious"), "x").unwrap();
-        let mut s = Session::new(&r);
-        s.ask(&["clone"]);
-        // All of this has to be written to the disk before it can be asked where it is.
-        File::options().append(true).open(&kept).unwrap().write_all(&noise(MIB, 5).repeat(160)).unwrap();
-        let watch = Watch::new(&[&kept], libc::IN_OPEN);
-        let text = std::thread::scope(|t| {
-            t.spawn(|| {
-                // Until the delete opens the other copy.
-                watch.wait();
-                if swap { fs::rename(r.join("precious"), &clone).unwrap() } else { fs::hard_link(&clone, r.join("new")).unwrap() }
+        let in_time = |n: u32| {
+            let r = r.join(format!("{swap}-{n}"));
+            let kept = file(r.join("keep/it"), 4 * MIB);
+            let clone = copy(&kept, r.join("clone"));
+            fs::write(r.join("precious"), "x").unwrap();
+            let mut s = Session::new(&r);
+            s.ask(&["clone"]);
+            // All of this has to be written to the disk before it can be asked where it is.
+            File::options().append(true).open(&kept).unwrap().write_all(&noise(MIB, 5).repeat(160)).unwrap();
+            let watch = Watch::new(&[&kept], libc::IN_OPEN);
+            let (text, came) = std::thread::scope(|t| {
+                let other = t.spawn(|| {
+                    // Until the delete opens the other copy.
+                    watch.wait();
+                    if swap { exchange(&r.join("precious"), &clone) } else { fs::hard_link(&clone, r.join("new")).is_ok() }
+                });
+                let text = s.yes(&mut || {});
+                // The thread ends in any case.
+                File::open(&kept).unwrap();
+                (text, other.join().unwrap())
             });
-            let text = s.yes(&mut || {});
-            // The thread ends in any case.
-            File::open(&kept).unwrap();
-            text
-        });
-        assert!(clone.exists() && text.contains("changed since the scan"), "{text}");
-        assert!(!swap || fs::read(&clone).unwrap() == b"x");
+            let stays = clone.exists() && text.contains("changed since the scan");
+            assert!(came || !stays, "{text}");
+            // The other name can also come after the last look. Then nothing is freed either.
+            assert!(swap || !came || stays || text.contains("Deleted clone, 0 B freed"), "{text}");
+            assert!(!swap || !stays || fs::read(&clone).unwrap() == b"x");
+            stays
+        };
+        // On a busy machine the thread can wake up when the file is gone already.
+        assert!((0..20).any(in_time), "never in time");
     }
     fs::remove_dir_all(r).unwrap();
+}
+
+/// Two files get the name of each other. False if one is not there.
+fn exchange(a: &Path, b: &Path) -> bool {
+    let [a, b] = [a, b].map(|p| CString::new(p.as_os_str().as_bytes()).unwrap());
+    unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_EXCHANGE) == 0 }
 }
 
 /// A copy that changes while the delete is on its way, after it was looked at once.
