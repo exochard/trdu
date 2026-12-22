@@ -573,7 +573,7 @@ impl App {
     /// Asks about a delete, with what the new look at the files found.
     pub fn ask(&mut self, victims: Vec<Victim>, mut seen: Seen) {
         let locked = std::mem::take(&mut seen.locked);
-        self.tree.update(&[], seen);
+        self.tree.update(&[], Vec::new(), seen);
         let there = |v: &Victim| !self.tree.entry(v.item).has(flag::GONE);
         let (mut victims, gone): (Vec<Victim>, Vec<Victim>) = victims.into_iter().partition(there);
         let mut refused = Outcome::default();
@@ -613,11 +613,11 @@ impl App {
     }
 
     /// Takes what was deleted out of the tree and says so. `seen` is what
-    /// `look::after_delete` found. The user already knows about the first `known` things that
+    /// `look::after_change` found. The user already knows about the first `known` things that
     /// stayed.
     pub fn deleted(&mut self, victims: &[Victim], out: Outcome, seen: Seen, known: u64) {
         self.goes.clear();
-        self.tree.update(&[&out.gone[..], &out.missing].concat(), seen);
+        self.tree.update(&[&out.gone[..], &out.missing].concat(), Vec::new(), seen);
 
         // The selection stays where it was, or goes to the next item that is left.
         let next = self.rows.iter().skip(self.cursor).chain(self.rows[..self.cursor.min(self.rows.len())].iter().rev());

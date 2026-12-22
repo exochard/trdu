@@ -77,7 +77,7 @@ impl Session {
             at_error();
             Answer::Skip
         });
-        let seen = look::after_delete(&self.app.tree, &[&out.gone[..], &out.missing].concat(), 4);
+        let seen = look::after_change(&self.app.tree, &[&out.gone[..], &out.missing].concat(), &[], 4);
         self.app.deleted(&victims, out, seen, 0);
         self.victims = victims;
         self.show()

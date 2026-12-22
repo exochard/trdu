@@ -6,7 +6,7 @@ use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const CWD: RawFd = libc::AT_FDCWD;
@@ -36,8 +36,12 @@ pub fn walk<'a>(from: OwnedFd, names: impl IntoIterator<Item = &'a OsStr>) -> io
 
 /// One step of `walk`.
 pub fn step(from: &OwnedFd, name: &OsStr) -> io::Result<OwnedFd> {
-    let name = CString::new(name.as_bytes())?;
-    open(from.as_raw_fd(), &name, libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+    reach_dir(from.as_raw_fd(), &CString::new(name.as_bytes())?)
+}
+
+/// As `open_dir` for a folder that nobody has to list, which takes no right to read it.
+pub fn reach_dir(at: RawFd, name: &CStr) -> io::Result<OwnedFd> {
+    open(at, name, libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
 }
 
 /// As `walk`, for a path without symlinks from the top.
@@ -169,9 +173,19 @@ pub fn is_fixed(st: &libc::statx) -> bool {
     st.stx_attributes & (libc::STATX_ATTR_IMMUTABLE | libc::STATX_ATTR_APPEND) as u64 != 0
 }
 
+/// A folder that this variable names, or the usual place of it in the home folder.
+pub fn user_folder(variable: &str, usual: &str) -> Option<PathBuf> {
+    let folder = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
+    folder(variable).or_else(|| Some(folder("HOME")?.join(usual)))
+}
+
+/// The user this program runs as.
+pub fn me() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
 pub fn is_own(st: &libc::statx) -> bool {
-    let me = unsafe { libc::geteuid() };
-    me == 0 || st.stx_uid == me
+    me() == 0 || st.stx_uid == me()
 }
 
 /// Says when something is mounted or unmounted.
@@ -187,6 +201,33 @@ impl MountWatch {
         let Some(file) = &self.0 else { return false };
         let mut p = libc::pollfd { fd: file.as_raw_fd(), events: libc::POLLPRI, revents: 0 };
         unsafe { libc::poll(&raw mut p, 1, 0) > 0 }
+    }
+}
+
+/// Moves a file or folder on its disk. Fails if something has the new name.
+pub fn rename_new(from: &OwnedFd, name: &CStr, to: &OwnedFd, new: &CStr) -> io::Result<()> {
+    match unsafe { libc::renameat2(from.as_raw_fd(), name.as_ptr(), to.as_raw_fd(), new.as_ptr(), libc::RENAME_NOREPLACE) } {
+        0 => Ok(()),
+        // Some network filesystems can only replace what is there.
+        _ if io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) => Err(io::Error::other("no safe move on this filesystem")),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// A new folder that only this user can enter.
+pub fn make_dir(at: &OwnedFd, name: &CStr) -> io::Result<()> {
+    match unsafe { libc::mkdirat(at.as_raw_fd(), name.as_ptr(), 0o700) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// A new file that only this user can read. Fails if something has the name.
+pub fn make_file(at: &OwnedFd, name: &CStr) -> io::Result<std::fs::File> {
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    match unsafe { libc::openat(at.as_raw_fd(), name.as_ptr(), flags, 0o600) } {
+        fd if fd >= 0 => Ok(unsafe { std::fs::File::from_raw_fd(fd) }),
+        _ => Err(io::Error::last_os_error()),
     }
 }
 
@@ -319,15 +360,24 @@ pub fn btrfs_space(dir: &OwnedFd) -> io::Result<Vec<SpaceGroup>> {
     Ok(args.groups[..(args.found as usize).min(GROUPS)].to_vec())
 }
 
+fn local(seconds: i64) -> libc::tm {
+    let mut out = MaybeUninit::<libc::tm>::zeroed();
+    unsafe {
+        libc::localtime_r(&seconds, out.as_mut_ptr());
+        out.assume_init()
+    }
+}
+
 /// Year, month and day in the local time zone.
 pub fn local_date(seconds: u32) -> (i32, i32, i32) {
-    let t = seconds as libc::time_t;
-    let mut out = MaybeUninit::<libc::tm>::zeroed();
-    let tm = unsafe {
-        libc::localtime_r(&t, out.as_mut_ptr());
-        out.assume_init()
-    };
+    let tm = local(seconds as i64);
     (tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday)
+}
+
+/// Now, in the local time zone: `2026-12-22T13:05:11`.
+pub fn local_time() -> String {
+    let tm = local((now() / 1_000_000_000) as i64);
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)
 }
 
 /// Lets a wide tree keep one descriptor open per directory in progress.

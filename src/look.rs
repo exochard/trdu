@@ -355,11 +355,15 @@ pub fn before_delete(tree: &Tree, items: &[Item], threads: usize, progress: &Pro
     seen
 }
 
-/// Looks again at what shared data or an inode with these items, which are gone.
-pub fn after_delete(tree: &Tree, gone: &[Item], threads: usize) -> Seen {
+/// Looks again at what shares data or an inode with items that are gone from where they were, or
+/// came there. Both as in `Tree::update`.
+pub fn after_change(tree: &Tree, gone: &[Item], new: &[(u32, Tree)], threads: usize) -> Seen {
     let left: HashSet<u32> = gone.iter().map(|i| i.dir).collect();
     let gone = tree.reach_all(gone);
-    look_at(tree, tree.around(&|i| gone.has(i), &[], HashMap::new()), left, true, threads, &Progress::default())
+    let trees = || new.iter().map(|(_, new)| new);
+    let shared: Vec<SharedRange> = trees().flat_map(|t| &t.shared).map(|r| SharedRange { item: Item { dir: ROOT, at: NO_ENTRY }, ..*r }).collect();
+    let numbers = trees().flat_map(|t| &t.links).map(|l| ((l.dev, l.ino), l.names)).collect();
+    look_at(tree, tree.around(&|i| i.at == NO_ENTRY || gone.has(i), &shared, numbers), left, true, threads, &Progress::default())
 }
 
 /// Looks again at what shares data or an inode with a folder, as it was and as it is in `new`.

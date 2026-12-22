@@ -114,8 +114,8 @@ fn same_as_fresh(f: &Folder, t: &Tree) {
 
 /// Items that are gone from the disk.
 fn forget(t: &mut Tree, gone: &[Item]) {
-    let seen = look::after_delete(t, gone, 4);
-    t.update(gone, seen);
+    let seen = look::after_change(t, gone, &[], 4);
+    t.update(gone, Vec::new(), seen);
 }
 
 fn rescan(f: &Folder, t: &mut Tree, dir: u32, path: &str) {

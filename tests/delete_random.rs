@@ -1,5 +1,5 @@
-//! Deletes at random from folders that change at random, and compares every single name
-//! on the disk before and after. Runs only in the sandbox.
+//! Deletes at random from folders that change at random, or moves to the trash, and compares every
+//! single name on the disk before and after. Runs only in the sandbox.
 
 mod common;
 
@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use trdu::delete::{Answer, Base, Progress, Victim};
 use trdu::scan::{Options, scan};
+use trdu::trash::{self, Bins};
 use trdu::tree::Tree;
 
 struct Dice(u64);
@@ -197,8 +198,8 @@ fn rounds(numbers: std::ops::Range<u64>) {
         }
         if changes == 0 {
             assert!(out.kept_count == 0 && out.missing.is_empty() && out.gone.len() == victims.len(), "round {round}: {out:?}");
-            let seen = trdu::look::after_delete(&tree, &out.gone, 2);
-            tree.update(&out.gone, seen);
+            let seen = trdu::look::after_change(&tree, &out.gone, &[], 2);
+            tree.update(&out.gone, Vec::new(), seen);
             let fresh = scan(&root, &options, &Default::default()).unwrap();
             assert_eq!((tree.total().items, tree.total().frees), (fresh.total().items, fresh.total().frees), "round {round}");
             untouched += 1;
@@ -206,5 +207,95 @@ fn rounds(numbers: std::ops::Range<u64>) {
         fs::remove_dir_all(&top).unwrap();
     }
     assert!(went > 200 && untouched == 50, "{went} names went, {untouched} rounds without changes");
+    fs::remove_dir_all(place).unwrap();
+}
+
+/// 300 rounds in two parts.
+#[test]
+fn what_goes_to_the_trash_is_whole_and_comes_back_1() {
+    moves(1001..1151);
+}
+#[test]
+fn what_goes_to_the_trash_is_whole_and_comes_back_2() {
+    moves(1151..1301);
+}
+
+fn moves(numbers: std::ops::Range<u64>) {
+    let Some(place) = common::place_to_delete(&format!("random-{}", numbers.start)) else { return };
+    let options = Options { threads: 2, ..Options::default() };
+    let (mut went, mut stayed, mut untouched) = (0, 0, 0);
+    for round in numbers {
+        let d = &mut Dice(round.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let top = place.join(round.to_string());
+        let (root, outside, spare) = (top.join("scan"), top.join("outside"), top.join("spare"));
+        for dir in [&root, &outside, &spare] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fill(&outside, &spare, d);
+        fill(&root, &outside, d);
+        // If something takes the place of this folder, the trash is at the top of the mount.
+        let data = if round % 2 == 0 { top.join("data") } else { root.join("home/data") };
+        fs::create_dir_all(data.parent().unwrap()).unwrap();
+        let bins = Bins::new(Some(data.clone()));
+        write_out(&root);
+
+        let mut tree = scan(&root, &options, &Default::default()).unwrap();
+        let scanned = names(&root);
+        let changes = if round % 3 == 0 { 0 } else { 1 + d.roll(4) };
+        let early = d.roll(changes + 1);
+        (0..early).for_each(|n| if root.is_dir() && !root.is_symlink() { change(&root, &outside, &spare, n, d) });
+        let victims = ask(&tree, d);
+        (early..changes).for_each(|n| if root.is_dir() && !root.is_symlink() { change(&root, &outside, &spare, n, d) });
+
+        let before = names(&top);
+        let (out, moved) = bins.take(&tree, &victims, &Progress::default(), &mut |_, _| Answer::Skip);
+        let after = names(&top);
+
+        assert_eq!(out.gone.len(), moved.len(), "round {round}");
+        for m in &moved {
+            assert!(victims.iter().any(|v| root.join(&v.path) == m.from), "round {round}: {m:?} was not confirmed");
+        }
+        let now = |p: &Path| moved.iter().find_map(|m| Some((m.path(), p.strip_prefix(&m.from).ok()?.to_owned()))).map_or(p.to_owned(), |(at, rest)| at.iter().chain(rest.iter()).collect());
+        for (path, m) in &before {
+            let there = fs::symlink_metadata(now(path)).ok().map(|m| (m.dev(), m.ino(), m.is_dir()));
+            assert_eq!(there.as_ref(), Some(m), "round {round}: {path:?} is lost: {out:?}");
+            if now(path) != *path {
+                assert_eq!(scanned.get(path), Some(m), "round {round}: {path:?} is not what was scanned");
+            }
+        }
+        // A note for each, and what the trash is made of.
+        assert!(after.len() <= before.len() + moved.len() + 5, "round {round}: something new appeared");
+        let own_root = fs::symlink_metadata(&root).is_ok_and(|m| (m.dev(), m.ino()) == tree.identity_of_root());
+        let same = |p: &Path| scanned.get(p) == before.get(p);
+        for v in &victims {
+            let at = root.join(&v.path);
+            let whole = before.keys().filter(|p| p.starts_with(&at)).all(|p| same(p)) && at.ancestors().take_while(|a| *a != root).all(same);
+            let holds_trash = data.starts_with(&at);
+            assert_eq!(moved.iter().any(|m| m.from == at), own_root && whole && !holds_trash, "round {round}: {at:?} {out:?}");
+        }
+        went += moved.len();
+        stayed += out.kept_count;
+        if changes == 0 {
+            let paths: Vec<PathBuf> = moved.iter().flat_map(|m| [m.from.clone(), m.path(), m.note()]).collect();
+            let mut update = |when: &str| {
+                let (gone, new) = trash::changes(&tree, &paths, &options, &Default::default());
+                let seen = trdu::look::after_change(&tree, &gone, &new, 2);
+                tree.update(&gone, new, seen);
+                let fresh = scan(&root, &options, &Default::default()).unwrap();
+                assert_eq!((tree.total().items, tree.total().disk, tree.total().frees), (fresh.total().items, fresh.total().disk, fresh.total().frees), "round {round}, {when}");
+            };
+            update("there");
+            moved.iter().rev().for_each(|m| m.put_back().unwrap());
+            update("and back");
+            untouched += 1;
+        } else {
+            moved.iter().rev().for_each(|m| m.put_back().unwrap());
+        }
+        let mut back = names(&top);
+        back.retain(|p, _| before.contains_key(p) || !data.starts_with(p) && !p.starts_with(&data));
+        assert_eq!(back, before, "round {round}: not as it was");
+        fs::remove_dir_all(&top).unwrap();
+    }
+    assert!(went > 100 && stayed > 10 && untouched == 50, "{went} went, {stayed} stayed, {untouched} rounds without changes");
     fs::remove_dir_all(place).unwrap();
 }

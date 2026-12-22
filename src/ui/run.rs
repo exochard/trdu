@@ -341,7 +341,7 @@ fn delete_shown(terminal: &mut DefaultTerminal, app: &mut App, victims: Vec<Vict
             let out = base.remove(tree, &victims, &p, &mut ask);
             // What is left is looked at again. That is short, and nothing goes any more.
             done.store(true, Ordering::Relaxed);
-            let seen = look::after_delete(tree, &[&out.gone[..], &out.missing].concat(), opt.threads);
+            let seen = look::after_change(tree, &[&out.gone[..], &out.missing].concat(), &[], opt.threads);
             (out, seen)
         });
         let start = Instant::now();

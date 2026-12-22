@@ -64,7 +64,7 @@ impl Screen {
     /// What the program does after `yes`.
     fn delete(&mut self, victims: &[Victim]) {
         let out = Base::new(&self.app.tree).remove(&self.app.tree, victims, &Default::default(), &mut |_, _| Answer::Skip);
-        let seen = look::after_delete(&self.app.tree, &out.gone, 4);
+        let seen = look::after_change(&self.app.tree, &out.gone, &[], 4);
         self.app.deleted(victims, out, seen, 0);
     }
     fn show(&mut self, width: u16, height: u16) -> String {

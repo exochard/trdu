@@ -174,7 +174,7 @@ fn some_rounds(numbers: std::ops::Range<u64>) {
         chosen.dedup();
         let chosen = tree.outermost(&chosen);
         let seen = look::before_delete(&tree, &chosen, 2, &Default::default());
-        tree.update(&[], seen);
+        tree.update(&[], Vec::new(), seen);
         let base = Base::new(&tree);
         let victims: Vec<Victim> = chosen.iter().filter_map(|i| {
             let path = tree.path(*i);
@@ -222,8 +222,8 @@ fn some_rounds(numbers: std::ops::Range<u64>) {
         refused += out.kept.iter().any(|(_, why)| why == "now the last copy") as u32;
         // What the list says afterwards is what a new scan says.
         let gone = [&out.gone[..], &out.missing].concat();
-        let seen = look::after_delete(&tree, &gone, 2);
-        tree.update(&gone, seen);
+        let seen = look::after_change(&tree, &gone, &[], 2);
+        tree.update(&gone, Vec::new(), seen);
         if since + changes == 0 {
             let new = scan(&root, &Options { threads: 2, ..Options::default() }, &Default::default()).unwrap();
             for (i, _) in (0..tree.dirs.len() as u32).flat_map(|d| tree.children(d)) {

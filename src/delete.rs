@@ -44,14 +44,14 @@ impl Identity {
 
 /// What is there under a name now.
 #[derive(Clone, Copy)]
-struct Found {
-    id: Identity,
+pub(crate) struct Found {
+    pub id: Identity,
     names: u32,
     st: libc::statx,
 }
 
 impl Found {
-    fn at(folder: &OwnedFd, name: &CStr) -> io::Result<Self> {
+    pub fn at(folder: &OwnedFd, name: &CStr) -> io::Result<Self> {
         let flags = if name.is_empty() { libc::AT_EMPTY_PATH } else { libc::AT_SYMLINK_NOFOLLOW };
         let st = sys::statx(folder.as_raw_fd(), name, flags)?;
         Ok(Self { id: Identity::of(&st), names: st.stx_nlink, st })
@@ -81,9 +81,9 @@ pub struct Progress {
     pub stop: AtomicBool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Outcome {
-    /// Removed, each with everything the scan saw in it.
+    /// Removed or moved, each with everything the scan saw in it.
     pub gone: Vec<Item>,
     /// Not there any more when their turn came.
     pub missing: Vec<Item>,
@@ -108,7 +108,7 @@ fn mounted_on(path: &Path) -> String {
     format!("mounted on {}", text::name(path.as_os_str()))
 }
 
-fn changed() -> io::Error {
+pub(crate) fn changed() -> io::Error {
     io::Error::other("changed since the scan")
 }
 
@@ -126,7 +126,7 @@ pub struct Base {
     pub mounted: HashMap<(u64, u64), PathBuf>,
     /// Names of each hard-linked file at the last look.
     names: HashMap<Item, u32>,
-    mounts: Mounts,
+    pub(crate) mounts: Mounts,
     watch: MountWatch,
     /// Counted as going with the folder they are in, though they would stay, and why.
     held: Vec<(Item, String)>,
@@ -147,6 +147,11 @@ impl Base {
             held.extend((!known).then(|| (item, "mount point".to_owned())));
         }
         Self { path: tree.root.clone(), dev: root.dev, ino: root.ino, mounted, names: tree.link_counts(), mounts: Mounts::read(&tree.root, false), watch, held }
+    }
+
+    /// Something was mounted or unmounted since. True only once.
+    pub(crate) fn is_old(&self) -> bool {
+        self.watch.changed()
     }
 
     /// Goes from the scanned folder down to `dir` and stops at the last folder that still is
@@ -181,7 +186,7 @@ impl Base {
     }
 
     /// The folder an item is in, open, and its name.
-    fn parent(&self, tree: &Tree, item: Item) -> io::Result<(OwnedFd, CString)> {
+    pub(crate) fn parent(&self, tree: &Tree, item: Item) -> io::Result<(OwnedFd, CString)> {
         match self.way(tree, item.dir)? {
             (at, fd) if at == item.dir => Ok((fd, CString::new(tree.name(item).as_bytes())?)),
             _ => Err(changed()),
@@ -204,7 +209,7 @@ impl Base {
     }
 
     /// Is this the item that was scanned, and may it go?
-    fn check(&self, tree: &Tree, above: &Identity, now: &Found, item: Item) -> io::Result<()> {
+    pub(crate) fn check(&self, tree: &Tree, above: &Identity, now: &Found, item: Item) -> io::Result<()> {
         let now = now.id;
         self.refuse(above, &now)?;
         // A folder that was to stay behind a mount, and the mount is gone.
@@ -315,7 +320,7 @@ impl Remover<'_> {
     /// To be called before anything is checked. Fails if a folder that is being emptied has a
     /// second place by now, where somebody may count on what is left in it.
     fn look_at_mounts(&mut self) -> io::Result<()> {
-        if self.base().watch.changed() {
+        if self.base().is_old() {
             let now = Base::new(self.tree);
             let apart = self.entered.iter().enumerate().find_map(|(n, id)| Some((n, now.mounted.get(id)?.clone())));
             self.apart = apart.into_iter().chain(self.apart.take()).min();

@@ -1,9 +1,10 @@
 //! Parallel directory walk.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -41,18 +42,40 @@ pub struct Progress {
     pub at: Mutex<PathBuf>,
 }
 
+/// The names to look for in a folder, and in each of those the same again, or everything.
+#[derive(Default)]
+pub struct Only(BTreeMap<CString, Option<Only>>);
+
+impl Only {
+    /// Adds a path with everything below it.
+    pub fn add(&mut self, path: &Path) {
+        let mut names = path.iter().filter(|n| *n != "/").filter_map(|n| CString::new(n.as_bytes()).ok()).peekable();
+        let mut at = self;
+        while let Some(name) = names.next() {
+            let below = at.0.entry(name).or_insert_with(|| Some(Only::default()));
+            if names.peek().is_none() {
+                *below = None;
+            }
+            let Some(next) = below else { return };
+            at = next;
+        }
+    }
+}
+
 /// A directory waiting to be read.
-struct Work {
+struct Work<'a> {
     id: u32,
     mount: u32,
     at: Arc<OwnedFd>,
     name: CString,
     /// What is known before reading it.
     dir: Dir,
+    /// `None` for all that is in it.
+    only: Option<&'a Only>,
 }
 
-struct Queue {
-    ready: Mutex<Vec<Work>>,
+struct Queue<'a> {
+    ready: Mutex<Vec<Work<'a>>>,
     wake: Condvar,
     /// Directories found but not finished.
     pending: AtomicUsize,
@@ -62,7 +85,7 @@ struct Queue {
 }
 
 /// Wakes the other threads if one panics, which would otherwise leave them waiting.
-struct Alarm<'a>(&'a Queue);
+struct Alarm<'a>(&'a Queue<'a>);
 
 impl Drop for Alarm<'_> {
     fn drop(&mut self) {
@@ -82,8 +105,16 @@ pub fn scan(path: &Path, opt: &Options, progress: &Progress) -> io::Result<Tree>
 /// Scans an open folder. `path` is its path without symlinks, `whole` that of the scan it
 /// belongs to: which of two mounts shows a file must be decided the same way for both.
 pub fn scan_at(at: OwnedFd, path: PathBuf, whole: &Path, opt: &Options, progress: &Progress) -> io::Result<Tree> {
+    scan_only(at, path, whole, None, opt, progress)
+}
+
+/// As `scan_at`, but if `only` names something, nothing else is looked at. That is also found on
+/// mounts a scan leaves out, and behind folders that cannot be listed.
+pub fn scan_only(at: OwnedFd, path: PathBuf, whole: &Path, only: Option<&Only>, opt: &Options, progress: &Progress) -> io::Result<Tree> {
     sys::raise_fd_limit();
-    sys::open_dir(at.as_raw_fd(), c".")?;
+    if only.is_none() {
+        sys::open_dir(at.as_raw_fd(), c".")?;
+    }
     let st = sys::statx(at.as_raw_fd(), c"", libc::AT_EMPTY_PATH)?;
     if st.stx_mask & libc::STATX_MNT_ID == 0 {
         return Err(io::Error::other("Linux 5.8 or newer is needed"));
@@ -96,7 +127,7 @@ pub fn scan_at(at: OwnedFd, path: PathBuf, whole: &Path, opt: &Options, progress
     let mount = mounts.index(st.stx_mnt_id).ok_or_else(|| io::Error::other("this folder is not in the mount table"))?;
 
     let queue = Queue {
-        ready: Mutex::new(vec![Work { id: ROOT, mount, at: Arc::new(at), name: c".".to_owned(), dir: folder(&st) }]),
+        ready: Mutex::new(vec![Work { id: ROOT, mount, at: Arc::new(at), name: c".".to_owned(), dir: folder(&st), only }]),
         wake: Condvar::new(),
         pending: AtomicUsize::new(1),
         idle: AtomicUsize::new(0),
@@ -113,7 +144,7 @@ pub fn scan_at(at: OwnedFd, path: PathBuf, whole: &Path, opt: &Options, progress
         return Err(io::ErrorKind::Interrupted.into());
     }
 
-    let mut dirs = vec![Dir::default(); queue.next_dir.into_inner() as usize];
+    let mut dirs = vec![Dir::default(); queue.next_dir.load(Ordering::Relaxed) as usize];
     let (mut segments, mut links, mut shared) = (Vec::new(), Vec::new(), Vec::new());
     let (mut mixed, mut private, mut young) = (HashMap::new(), HashMap::new(), HashMap::new());
     let mut used = vec![false; mounts.list.len()];
@@ -149,10 +180,10 @@ struct Harvest {
 }
 
 struct Worker<'a> {
-    queue: &'a Queue,
+    queue: &'a Queue<'a>,
     mounts: &'a Mounts,
     extents: bool,
-    local: Vec<Work>,
+    local: Vec<Work<'a>>,
     dents: Dents,
     map: ExtentMap,
     progress: &'a Progress,
@@ -164,7 +195,7 @@ struct Worker<'a> {
 type Found = (usize, CString, u32, Dir);
 
 impl<'a> Worker<'a> {
-    fn new(queue: &'a Queue, mounts: &'a Mounts, extents: bool, progress: &'a Progress) -> Self {
+    fn new(queue: &'a Queue<'a>, mounts: &'a Mounts, extents: bool, progress: &'a Progress) -> Self {
         Self {
             queue,
             mounts,
@@ -201,7 +232,7 @@ impl<'a> Worker<'a> {
         self.out
     }
 
-    fn next(&mut self) -> Option<Work> {
+    fn next(&mut self) -> Option<Work<'a>> {
         if let Some(w) = self.local.pop() {
             return Some(w);
         }
@@ -228,16 +259,27 @@ impl<'a> Worker<'a> {
         }
     }
 
-    fn read_dir(&mut self, work: Work) {
+    fn read_dir(&mut self, work: Work<'a>) {
         let (first, names_at) = (self.out.segment.entries.len() as u32, self.out.segment.names.len() as u64);
         let mut dir = Dir { first, names_at, filesystem: self.mounts.filesystem(work.mount), ..work.dir };
         // Before the listing: a file made while it runs may not be the one that was listed.
         dir.since = sys::now();
-        match sys::open_dir(work.at.as_raw_fd(), &work.name) {
+        let opened = match work.only {
+            Some(_) => sys::reach_dir(work.at.as_raw_fd(), &work.name),
+            None => sys::open_dir(work.at.as_raw_fd(), &work.name),
+        };
+        match opened {
             Err(_) => dir.own.errors += 1,
             Ok(fd) => {
                 self.out.used[work.mount as usize] = true;
                 let mut found = Vec::new();
+                if let Some(only) = work.only {
+                    only.0.keys().for_each(|name| self.entry(&fd, name, &work, &mut dir, &mut found));
+                    self.queue_found(fd, &work, dir.first, found);
+                    dir.len = self.out.segment.entries.len() as u32 - dir.first;
+                    self.out.dirs.push((work.id, dir));
+                    return;
+                }
                 let mut dents = std::mem::take(&mut self.dents);
                 loop {
                     match dents.fill(fd.as_raw_fd()) {
@@ -256,14 +298,14 @@ impl<'a> Worker<'a> {
                     let here = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()));
                     *self.progress.at.lock().unwrap() = here.unwrap_or_default();
                 }
-                self.queue_found(fd, work.id, dir.first, found);
+                self.queue_found(fd, &work, dir.first, found);
             }
         }
         dir.len = self.out.segment.entries.len() as u32 - dir.first;
         self.out.dirs.push((work.id, dir));
     }
 
-    fn queue_found(&mut self, fd: OwnedFd, parent: u32, first: u32, found: Vec<Found>) {
+    fn queue_found(&mut self, fd: OwnedFd, above: &Work<'a>, first: u32, found: Vec<Found>) {
         if found.is_empty() {
             return;
         }
@@ -272,7 +314,8 @@ impl<'a> Worker<'a> {
         let fd = Arc::new(fd);
         for (id, (entry, name, mount, dir)) in (ids..).zip(found) {
             self.out.segment.entries[entry].dir = id;
-            self.local.push(Work { id, mount, at: fd.clone(), name, dir: Dir { parent, at: entry as u32 - first, ..dir } });
+            let only = above.only.and_then(|only| only.0.get(&name)?.as_ref());
+            self.local.push(Work { id, mount, at: fd.clone(), name, dir: Dir { parent: above.id, at: entry as u32 - first, ..dir }, only });
         }
     }
 
@@ -294,7 +337,7 @@ impl<'a> Worker<'a> {
                 let item = Item { dir: work.id, at: self.out.segment.entries.len() as u32 - dir.first };
                 // One made a moment ago can be told from one made in the next moment only by its
                 // own time. This also holds if the clock was wrong when it was made.
-                if sys::born(&st) >= dir.since - STEP {
+                if sys::born(&st) >= dir.since - STEP || work.only.is_some() {
                     self.out.young.push((item, sys::born(&st)));
                 }
                 e.mtime = sys::modified(&st);
@@ -303,7 +346,7 @@ impl<'a> Worker<'a> {
                     _ => {
                         let same = st.stx_mnt_id == self.mounts.list[work.mount as usize].id;
                         // A single file can be a mount point too.
-                        match if same { Some(work.mount) } else { self.entered(&st) } {
+                        match if same { Some(work.mount) } else { self.entered(&st, work) } {
                             Some(mount) => self.file(&mut e, fd.as_raw_fd(), name, &st, mount, item, &mut dir.own),
                             None => (e.flags, e.disk, e.apparent) = (e.flags | flag::SKIPPED, 0, 0),
                         }
@@ -317,8 +360,8 @@ impl<'a> Worker<'a> {
     }
 
     /// The mount this name leads into, unless the scan leaves it out.
-    fn entered(&self, st: &libc::statx) -> Option<u32> {
-        self.mounts.index(st.stx_mnt_id).filter(|i| self.mounts.list[*i as usize].skip.is_none())
+    fn entered(&self, st: &libc::statx, from: &Work) -> Option<u32> {
+        self.mounts.index(st.stx_mnt_id).filter(|i| from.only.is_some() || self.mounts.list[*i as usize].skip.is_none())
     }
 
     fn subdir(&mut self, e: &mut Entry, name: &CStr, st: &libc::statx, work: &Work, found: &mut Vec<Found>) {
@@ -326,9 +369,9 @@ impl<'a> Worker<'a> {
         let here = self.mounts.list[mount as usize].id;
         let target = if st.stx_mnt_id == here {
             // Nested subvolumes and datasets share the mount and are read like any folder.
-            (!self.mounts.is_start(sys::device(st), st.stx_ino)).then_some(mount)
+            (work.only.is_some() || !self.mounts.is_start(sys::device(st), st.stx_ino)).then_some(mount)
         } else {
-            self.entered(st)
+            self.entered(st, work)
         };
         match target {
             Some(to) => {

@@ -64,8 +64,8 @@ impl Scanned {
     /// Takes what went out of the tree.
     fn update(&mut self, out: &Outcome) {
         let gone = [&out.gone[..], &out.missing].concat();
-        let seen = look::after_delete(&self.tree, &gone, 4);
-        self.tree.update(&gone, seen);
+        let seen = look::after_change(&self.tree, &gone, &[], 4);
+        self.tree.update(&gone, Vec::new(), seen);
     }
     fn end(self) {
         fs::remove_dir_all(self.root).unwrap();

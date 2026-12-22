@@ -1,9 +1,9 @@
 //! The scanned tree and the accounting that counts shared data once.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::look::{Look, Numbers, Seen, Sizes, incomplete};
 use crate::mounts::Mount;
@@ -942,12 +942,6 @@ impl Tree {
         &mut self.segments[d.segment as usize].entries[(d.first + i.at) as usize]
     }
 
-    /// Forgets items that are gone, and puts what a new look found in place of what was known.
-    pub fn update(&mut self, gone: &[Item], seen: Seen) {
-        self.take_in(gone, seen);
-        self.settle();
-    }
-
     fn take_in(&mut self, gone: &[Item], seen: Seen) {
         let looked: HashSet<Item> = seen.files.iter().map(|(i, _)| *i).collect();
         let gone: HashSet<Item> = gone.iter().chain(seen.files.iter().filter(|(_, l)| l.is_none()).map(|(i, _)| i)).copied().collect();
@@ -994,9 +988,8 @@ impl Tree {
         for (d, now) in seen.folders {
             let d = &mut self.dirs[d as usize];
             if !d.gone {
-                let of = |(disk, apparent)| Totals { disk, frees: disk, du: disk, apparent, ..Totals::default() };
-                d.own.take(&of(d.itself));
-                d.own.add(&of(now));
+                d.own.take(&itself(d.itself));
+                d.own.add(&itself(now));
                 d.itself = now;
             }
         }
@@ -1078,6 +1071,9 @@ impl Tree {
             }
         }
         let place = |i: Item| Item { dir: moved(i.dir), ..i };
+        // One can have been mounted since, with the number of another one that is not there any more.
+        self.mounts.retain(|old| new.mounts.iter().all(|m| m.id != old.id));
+        self.mounts.extend(new.mounts);
         self.links.extend(new.links.into_iter().map(|l| Link { item: place(l.item), ..l }));
         self.young.extend(new.young.into_iter().map(|(i, born)| (place(i), born)));
         self.mixed.extend(new.mixed.into_iter().map(|(i, size)| (place(i), size)));
@@ -1085,6 +1081,75 @@ impl Tree {
         self.shared.extend(new.shared.into_iter().map(|r| SharedRange { item: place(r.item), ..r }));
         self.take_in(&[], seen);
         self.settle();
+    }
+
+    /// Something in these items that is on another disk or shows elsewhere too, so a delete would
+    /// leave it.
+    pub(crate) fn apart_in(&self, items: &[Item]) -> Option<Item> {
+        let all = self.reach_all(items);
+        let skipped = |d: u32| self.children(d).find(|(_, e)| e.has(flag::SKIPPED)).map(|(i, _)| i);
+        all.dirs().find_map(|d| if self.dirs[d as usize].apart { self.item_of(d) } else { skipped(d) })
+    }
+
+    /// A folder in these items that could not be read as a whole.
+    pub(crate) fn unread_in(&self, items: &[Item]) -> Option<Item> {
+        self.reach_all(items).dirs().find(|d| self.dirs[*d as usize].own.errors > 0).and_then(|d| self.item_of(d))
+    }
+
+    /// Forgets items that are `gone`, takes in what is `new`, and puts what another look found in
+    /// place of what was known. Each `new` is a scan of this folder in which only what appeared
+    /// was looked at.
+    pub fn update(&mut self, gone: &[Item], new: Vec<(u32, Tree)>, seen: Seen) {
+        for (dir, new) in new {
+            self.graft(dir, new);
+        }
+        self.take_in(gone, seen);
+        self.settle();
+    }
+
+    /// Lists what is in `new` next to what is in `dir` already.
+    fn graft(&mut self, dir: u32, new: Tree) {
+        let old = self.dirs[dir as usize];
+        // What is in a folder is listed in one piece, so all of it is listed again.
+        let entries = |segments: &[Segment], d: &Dir| {
+            let s = &segments[d.segment as usize];
+            let entries = s.entries[d.first as usize..][..d.len as usize].to_vec();
+            let long = entries.last().map_or(0, |e| e.name_at as usize + e.name_len as usize);
+            (entries, s.names[d.names_at as usize..][..long].to_vec())
+        };
+        let (mut all, mut names) = entries(&self.segments, &old);
+        let (more, more_names) = entries(&new.segments, &new.dirs[ROOT as usize]);
+        let before = names.len() as u32;
+        let (dirs, first, segments) = (self.dirs.len() as u32, all.len() as u32, self.segments.len() as u32);
+        let moved = |d: u32| match d {
+            NOT_A_DIR => NOT_A_DIR,
+            ROOT => dir,
+            d => dirs + d - 1,
+        };
+        let place = |i: Item| Item { dir: moved(i.dir), at: if i.dir == ROOT { first + i.at } else { i.at } };
+        all.extend(more.into_iter().map(|e| Entry { dir: moved(e.dir), name_at: before + e.name_at, ..e }));
+        names.extend(more_names);
+        for mut s in new.segments {
+            s.entries.iter_mut().for_each(|e| e.dir = moved(e.dir));
+            self.segments.push(s);
+        }
+        let top = new.dirs[ROOT as usize];
+        for d in &new.dirs[1..] {
+            let up = place(Item { dir: d.parent, at: d.at });
+            self.dirs.push(Dir { parent: up.dir, at: up.at, segment: d.segment + segments, ..*d });
+        }
+        let d = &mut self.dirs[dir as usize];
+        (d.segment, d.first, d.names_at, d.len) = (self.segments.len() as u32, 0, 0, all.len() as u32);
+        self.segments.push(Segment { entries: all, names });
+        d.own.add(&top.own);
+        // The folder itself is in both.
+        d.own.take(&itself(old.itself));
+        d.itself = top.itself;
+        self.links.extend(new.links.into_iter().map(|l| Link { item: place(l.item), ..l }));
+        self.young.extend(new.young.into_iter().map(|(i, born)| (place(i), born)));
+        self.mixed.extend(new.mixed.into_iter().map(|(i, size)| (place(i), size)));
+        self.private.extend(new.private.into_iter().map(|(i, size)| (place(i), size)));
+        self.shared.extend(new.shared.into_iter().map(|r| SharedRange { item: place(r.item), ..r }));
     }
 
     /// Adds shared data to the directories and sums everything up to the root.
@@ -1140,6 +1205,53 @@ impl Tree {
             }
         }
     }
+}
+
+/// Finds items by their whole path. Each folder on the way is read once, however many are asked for.
+pub(crate) struct Paths<'a> {
+    tree: &'a Tree,
+    names: HashMap<u32, HashMap<&'a OsStr, Item>>,
+}
+
+impl<'a> Paths<'a> {
+    pub fn new(tree: &'a Tree) -> Self {
+        Self { tree, names: HashMap::new() }
+    }
+
+    fn in_folder(&mut self, dir: u32, name: &OsStr) -> Option<Item> {
+        let all = || self.tree.children(dir).map(|(i, _)| (self.tree.name(i), i)).collect();
+        self.names.entry(dir).or_insert_with(all).get(name).copied()
+    }
+
+    /// What is listed there.
+    pub fn listed(&mut self, path: &Path) -> Option<Item> {
+        let (mut dir, mut found) = (ROOT, None);
+        for name in path.strip_prefix(&self.tree.root).ok()? {
+            let i = Some(dir).filter(|d| *d != NOT_A_DIR).and_then(|dir| self.in_folder(dir, name))?;
+            (dir, found) = (self.tree.entry(i).dir, Some(i));
+        }
+        found
+    }
+
+    /// Where something that appeared belongs: the last folder on the way that is listed, and the
+    /// first name that is not. What is in `gone` does not count as listed. `None` for what is not
+    /// in the scan, or listed already.
+    pub fn place_for(&mut self, path: &Path, gone: &HashSet<Item>) -> Option<(u32, OsString)> {
+        let mut dir = ROOT;
+        for name in path.strip_prefix(&self.tree.root).ok()? {
+            match self.in_folder(dir, name).filter(|i| !gone.contains(i)) {
+                None => return Some((dir, name.to_owned())),
+                Some(i) if self.tree.entry(i).is_dir() => dir = self.tree.entry(i).dir,
+                Some(_) => return None,
+            }
+        }
+        None
+    }
+}
+
+/// What a folder adds to its totals by itself (`Dir::itself`).
+fn itself((disk, apparent): (u64, u64)) -> Totals {
+    Totals { disk, frees: disk, du: disk, apparent, ..Totals::default() }
 }
 
 /// Cuts shared data into pieces that each have one set of users, and says from where to where
@@ -1362,7 +1474,7 @@ mod tests {
         let e = Entry { apparent: 9, disk: 10, ino: 5, name_at: 0, dir: NOT_A_DIR, mtime: 0, name_len: 1, flags: flag::UNCHECKED };
         t.segments = vec![Segment { entries: vec![e, e], names: b"x".to_vec() }];
         (t.dirs[1].len, t.dirs[1].own) = (2, Totals { disk: 20, maybe: 20, apparent: 18, du: 20, items: 2, ..Totals::default() });
-        t.update(&[Item { dir: 1, at: 0 }], Seen::default());
+        t.update(&[Item { dir: 1, at: 0 }], Vec::new(), Seen::default());
         assert_eq!(*t.total(), Totals { disk: 10, maybe: 10, apparent: 9, du: 10, items: 1, ..Totals::default() });
     }
 
@@ -1373,7 +1485,7 @@ mod tests {
         let size = |disk| Totals { disk, frees: disk, du: disk, apparent: disk, ..Totals::default() };
         (t.dirs[1].own, t.dirs[1].itself) = (size(9000), (8000, 8000));
         for now in [4000, 6000] {
-            t.update(&[], Seen { folders: vec![(1, (now, now))], ..Seen::default() });
+            t.update(&[], Vec::new(), Seen { folders: vec![(1, (now, now))], ..Seen::default() });
             assert_eq!(*t.total(), size(1000 + now));
         }
     }
