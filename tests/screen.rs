@@ -1242,13 +1242,17 @@ fn the_trash_says_what_was_where() {
         }
         t.show(140, 30);
 
-        // The question names where it was, and there is no trash in the trash.
+        // The question names where it was. Nothing in the trash goes there again, and the keys that
+        // mean that elsewhere do nothing.
         t.press("d");
         let text = t.show(140, 30);
         assert!(text.contains("Delete big/ from the trash?") && text.contains(&format!("{folder}/big/")), "{text}");
-        assert!(t.answer().ends_with(&["Frees  600.0 KiB".into(), "no       delete".into()]));
+        assert!(t.answer().ends_with(&["Frees  600.0 KiB".into(), "no       trash       delete".into()]));
         t.press("t");
         assert_eq!(t.chosen(), "no");
+        assert!(t.press("l\n") == Action::None && t.chosen() == "trash");
+        t.press("l");
+        assert_eq!(t.chosen(), "delete");
         t.press("\x1b");
         assert!(matches!(t.press("e"), Action::None));
         assert!(t.show(140, 30).contains("Empty the trash, 3 items?"));

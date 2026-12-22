@@ -68,11 +68,9 @@ pub(crate) enum Choice {
 }
 
 impl Choice {
-    /// Those on the screen. Without a trash its answer keeps its place, or the keys for it would
-    /// mean `delete`.
-    pub fn all(trash: &Option<Result<Together, String>>) -> &'static [Choice] {
-        if trash.is_some() { &[Choice::No, Choice::Trash, Choice::Delete] } else { &[Choice::No, Choice::Delete] }
-    }
+    /// Without a trash, and in it, that answer keeps its place, or the keys for it would mean
+    /// `delete`.
+    pub const ALL: [Choice; 3] = [Choice::No, Choice::Trash, Choice::Delete];
 
     pub fn is_there(self, trash: &Option<Result<Together, String>>) -> bool {
         self != Choice::Trash || matches!(trash, Some(Ok(_)))
@@ -372,7 +370,7 @@ impl App {
                 // cannot be read cannot be agreed to.
                 KeyCode::Char('h' | 'l' | 'y' | 't') | KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::Enter if !self.asked.get() => {}
                 KeyCode::Char('h' | 'l') | KeyCode::Left | KeyCode::Right | KeyCode::Tab => {
-                    let all = Choice::all(trash);
+                    let all = Choice::ALL;
                     let at = all.iter().position(|c| c == choice).unwrap_or(0);
                     *choice = match key {
                         KeyCode::Tab => all[(at + 1) % all.len()],

@@ -158,7 +158,7 @@ FAULTS = [
     ("the question does not know that there is no trash", "src/trash.rs", "                Err(why) => return Err(why.clone()),\n", "                Err(_) => continue,\n"),
     ("the trash is chosen though there is none", "src/ui/mod.rs", "KeyCode::Char('t') if Choice::Trash.is_there(trash) =>", "KeyCode::Char('t') =>"),
     ("the answer for the trash moves something though there is none", "src/ui/mod.rs", "                KeyCode::Enter if !choice.is_there(trash) => {}\n", ""),
-    ("the keys for the trash delete where there is none", "src/ui/mod.rs", "if trash.is_some() { &[Choice::No, Choice::Trash, Choice::Delete] }", "if matches!(trash, Some(Ok(_))) { &[Choice::No, Choice::Trash, Choice::Delete] }"),
+    ("the keys for the trash delete where there is none", "src/ui/mod.rs", "let all = Choice::ALL;", "let all: Vec<Choice> = Choice::ALL.into_iter().filter(|c| c.is_there(trash)).collect();"),
     ("a move to the trash seems to free something", "src/ui/draw.rs", "            Some(Dialog::Confirm { choice: Choice::Trash, .. }) => (Together::default(), false),\n", ""),
     ("a move under way seems to free something", "src/ui/draw.rs", "None if self.moves => (Together::default(), false),", "None if self.moves && false => (Together::default(), false),"),
     ("trash means delete", "src/ui/run.rs", "delete_shown(terminal, app, victims, true, opt)", "delete_shown(terminal, app, victims, false, opt)"),

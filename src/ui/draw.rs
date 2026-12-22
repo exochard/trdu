@@ -913,13 +913,13 @@ impl App {
         let on = Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD);
         let danger = BOLD.fg(Color::White).bg(Color::Red);
         let mut buttons = Vec::new();
-        for c in Choice::all(trash) {
+        for c in Choice::ALL {
             let (name, style) = match c {
                 Choice::No => ("  no  ", on),
                 Choice::Trash => ("  trash  ", on),
                 Choice::Delete => ("  delete  ", danger),
             };
-            let style = match (*c == choice, c.is_there(trash)) {
+            let style = match (c == choice, c.is_there(trash)) {
                 (true, true) => style,
                 (true, false) => SOFT.add_modifier(Modifier::REVERSED),
                 (false, true) => Style::new(),
