@@ -2,7 +2,7 @@
 
 True Disk Usage: a disk browser for the Linux terminal, with the keys of ncdu.
 
-![trdu started in a terminal, moving through folders](docs/trdu.gif)
+![trdu started in a terminal: a folder opened, two marked, the question before a delete, and the advanced view](docs/trdu.gif)
 
 On btrfs and XFS, `cp` does not copy the data (coreutils 9.0 and later): both files use the same
 blocks until one of them changes. `du` and ncdu count such data once per copy. trdu counts it
@@ -23,17 +23,26 @@ exits. `trdu --help` has the other options.
 
 ## Use
 
-The strips at the top lead from the whole disk to the folder you are in: each one is the yellow
-block of the strip above, enlarged. Dark blocks are data that other files share.
+trdu starts in the simple view: what takes space, the largest first, and what deleting it frees.
+The light part of a block comes back, the middle one may, and the dark one stays because other
+files share it. `v` opens the advanced view and goes back again, and the next start has the view
+you used last. `--simple` and `--advanced` choose one for that run.
 
-| | |
+| In both views | |
 | --- | --- |
 | `↑` `↓` `←` `→` or `h` `j` `k` `l` | move, open, go back |
 | `space`, `d` | mark, delete |
-| `f` | all files below this folder, by size |
 | `/` | filter: `cache`, `*.iso`, `>1G`, `>30d`, `!word` |
-| `D` | where the space of the disk went |
 | `r`, `?`, `q` | scan again, all keys, quit |
+
+The advanced view has the columns and keys of ncdu. The strips at its top lead from the whole disk
+to the folder you are in: each one is the yellow block of the strip above, enlarged.
+
+| In the advanced view | |
+| --- | --- |
+| `f` | all files below this folder, by size |
+| `D` | where the space of the disk went |
+| `n` `s` `C` `M` | sort by name, size, items, date |
 
 `≥` and `≤` mean at least and at most. Without root, btrfs does not say whether a snapshot or a
 file outside the scan holds the data too.
