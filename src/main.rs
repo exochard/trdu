@@ -21,11 +21,6 @@ Usage: trdu [options] [folder]
   -h, --help
   -V, --version";
 
-/// Deleting is on only in the sandbox for now, see `sandbox/play`.
-fn delete_is_on() -> bool {
-    std::path::Path::new("/sandbox/.trdu-sandbox").exists()
-}
-
 struct Args {
     path: PathBuf,
     lines: usize,
@@ -70,7 +65,7 @@ fn main() -> ExitCode {
         }
     };
     let screen = std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
-    let done = if a.plain || !screen { print(&a) } else { trdu::ui::run(&a.path, &a.scan, if delete_is_on() { a.read_only } else { a.read_only.max(1) }) };
+    let done = if a.plain || !screen { print(&a) } else { trdu::ui::run(&a.path, &a.scan, a.read_only) };
     match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

@@ -64,6 +64,7 @@ FAULTS = [
     ("a rescan only asks files as large as the new data", "src/tree.rs", "self.private(*i) > 0 &&", "self.private(*i) > 100 << 10 &&"),
     ("what is left is not looked at again", "src/look.rs", "    look_at(tree, tree.around(&|i| gone.has(i), &[], HashMap::new()), left,", "    look_at(tree, Vec::new(), left.into_iter().filter(|_| gone.has(Item { dir: 0, at: 0 }) && false),"),
     ("yes can be chosen unseen", "src/ui/mod.rs", "*yes = self.asked.get() && !*yes,", "*yes = !*yes,"),
+    ("-r is ignored", "src/main.rs", "&a.scan, a.read_only)", "&a.scan, 0)"),
     ("typing ahead answers", "src/ui/run.rs", "            typed_before(terminal)?;\n", ""),
     ("typing ahead answers a question that comes into view later", "src/ui/run.rs", "asked = app.asked.get();", "asked = app.dialog.is_some();"),
     ("keys typed before a far terminal shows the question answer it", "src/ui/run.rs", "    while start.elapsed() < FAR && cursor()? != Some(place) {}\n", ""),

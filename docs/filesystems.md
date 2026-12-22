@@ -1,8 +1,8 @@
 # What each filesystem reports
 
 `st_blocks` is the size a filesystem gives for one file. This is what it counts,
-read from the kernel, OpenZFS, bcachefs and ntfs-3g sources on 2026-12-21. Only
-btrfs has been tried with trdu so far.
+read from the kernel, OpenZFS, bcachefs and ntfs-3g sources on 2026-12-21. trdu
+has been tried on btrfs, tmpfs, XFS and ext4.
 
 | Filesystem | Size of one file | Shared data | Better source |
 | --- | --- | --- | --- |

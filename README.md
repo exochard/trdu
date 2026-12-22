@@ -18,7 +18,8 @@ cargo install --path .
 trdu ~/Downloads
 ```
 
-`trdu --plain` prints a list and exits. `trdu --help` has the other options.
+cargo puts it in `~/.cargo/bin`, which has to be in your `PATH`. `trdu --plain` prints a list and
+exits. `trdu --help` has the other options.
 
 ## Use
 
@@ -39,16 +40,29 @@ file outside the scan holds the data too.
 
 ## Deleting
 
-Deleting is switched off for real files in this version. `sandbox/play` opens trdu on sample
-files, where it is on and nothing else can be reached. It needs bubblewrap.
+`d` asks before anything goes. The question names what goes, what that **Frees**, what **Stays**
+because another file uses it, what a program still has **Open** and what is **Locked** in a
+folder you cannot write to. There is no trash and no undo. `trdu -r` switches deleting off.
+
+- Only what the scan listed goes. Files made since then stay, and so do mounts and btrfs
+  subvolumes inside a folder.
+- trdu looks at the files again before it asks, and at those that share their data once more
+  right before each file is removed. If they are gone by then, the file stays: "now the last
+  copy".
+- If the other file changes a little after the question, the delete goes on: up to a thousandth
+  of the data they share, and nothing for files under 4 MiB. The old version of that part is gone
+  then. Otherwise a copy of a virtual machine's disk could never be deleted while it runs.
+
+`sandbox/play` opens trdu on sample files, with nothing else in reach. It needs bubblewrap.
 
 ## Limits
 
-- Only btrfs and tmpfs have been tried. [docs/filesystems.md](docs/filesystems.md) lists what
-  other filesystems report.
+- trdu is made on btrfs. Scanning and deleting were also tried on XFS and ext4, in a virtual
+  machine. [docs/filesystems.md](docs/filesystems.md) lists what other filesystems report.
 - Compressed files count in full on btrfs, marked with `≤`.
-- Sizes are from the last scan. If files were copied, moved or removed since, **Frees** can be
-  too high until you scan the whole folder again.
+- The list shows the sizes of the last scan. If files were copied, moved or removed since,
+  **Frees** can be too high there, and it includes what you have no right to delete. The question
+  before a delete has the sizes of that moment.
 - Looking for shared data takes time: 1.5 s for 2.84 million items, against 0.9 s for
   `ncdu -t 64` or `trdu --no-shared`.
 
