@@ -59,6 +59,7 @@ FAULTS = [
     ("a file held in another way counts as freed", "src/delete.rs", "|went| !went)", "|_| false)"),
     ("an open file is promised", "src/look.rs", "sizes.open(file.ok().and_then(|f| sys::in_use(&f)));", "{ let _ = file; }"),
     ("a rescan does not ask who else has the new shared data", "src/look.rs", "    others.extend(tree.may_share(&inside, &shared));\n", "    let _ = Tree::may_share;\n"),
+    ("a rescan does not ask small files", "src/scan.rs", "if path != whole {", "if path != whole && false {"),
     ("a rescan only asks files as large as the new data", "src/tree.rs", "self.private(*i) > 0 &&", "self.private(*i) > 100 << 10 &&"),
     ("what is left is not looked at again", "src/look.rs", "    look_at(tree, tree.around(&|i| gone.has(i), &[], HashMap::new()), left,", "    look_at(tree, Vec::new(), left.into_iter().filter(|_| gone.has(Item { dir: 0, at: 0 }) && false),"),
     ("yes can be chosen unseen", "src/ui/mod.rs", "*yes = self.asked.get() && !*yes,", "*yes = !*yes,"),

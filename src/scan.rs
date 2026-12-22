@@ -88,7 +88,11 @@ pub fn scan_at(at: OwnedFd, path: PathBuf, whole: &Path, opt: &Options, progress
     if st.stx_mask & libc::STATX_MNT_ID == 0 {
         return Err(io::Error::other("Linux 5.8 or newer is needed"));
     }
-    let mounts = Mounts::read(whole, opt.one_mount);
+    let mut mounts = Mounts::read(whole, opt.one_mount);
+    if path != whole {
+        // There is time to ask about each small file. One that was cut from a copy still shares.
+        mounts.list.iter_mut().for_each(|m| m.inline_up_to = 0);
+    }
     let mount = mounts.index(st.stx_mnt_id).ok_or_else(|| io::Error::other("this folder is not in the mount table"))?;
 
     let queue = Queue {

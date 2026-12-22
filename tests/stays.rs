@@ -264,6 +264,22 @@ fn a_rescan_finds_the_files_that_were_joined() {
     fs::remove_dir_all(r).unwrap();
 }
 
+/// What is left of a copy that was cut to a few bytes is not asked about in a whole scan.
+#[test]
+fn a_rescan_asks_the_small_files_too() {
+    let Some(r) = common::place_to_delete("stays-cut") else { return };
+    let big = file(r.join("a/big"), 8 * MIB);
+    fs::create_dir(r.join("b")).unwrap();
+    let mut s = Session::new(&r);
+    let small = copy(&big, r.join("b/small"));
+    File::options().write(true).open(&small).unwrap().set_len(1000).unwrap();
+    s.rescan("b");
+    let new = fresh(&r);
+    let frees = |t: &Tree| t.frees(t.find("a/big").unwrap());
+    assert!(s.frees("a/big").0 <= frees(&new).0, "{:?} {:?}", s.frees("a/big"), frees(&new));
+    fs::remove_dir_all(r).unwrap();
+}
+
 /// The same without any rescan: nobody knows who has the copy, only that somebody does.
 #[test]
 fn a_new_copy_that_no_scan_saw_is_no_promise() {
