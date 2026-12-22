@@ -83,16 +83,25 @@ pub fn date(seconds: u32) -> String {
 /// A name as it can be shown. Whatever would be invisible, look like something else or
 /// steer the terminal is written out, so two different names never look the same.
 pub fn name(n: &OsStr) -> String {
-    let mut out = String::with_capacity(n.len());
-    for part in n.as_bytes().utf8_chunks() {
+    let (mut out, bytes, mut at) = (String::with_capacity(n.len()), n.as_bytes(), 0);
+    for part in bytes.utf8_chunks() {
         let mut before = ' ';
         for c in part.valid().chars() {
+            let (first, next) = (at == 0 || bytes[at - 1] == b'/', at + c.len_utf8());
+            let last = next == bytes.len() || bytes[next] == b'/';
+            at = next;
             // Two characters that Persian and Indic words and joined emoji are written with.
             let joins = matches!(c, '\u{200c}' | '\u{200d}') && !before.is_ascii() || c == '\u{fe0f}' && pictures(before);
-            let space = c.is_whitespace() && !matches!(c, ' ' | '\u{3000}');
-            if c.is_control() || space || (unseen(c) && !joins) {
+            // At an end nobody sees a space.
+            let space = c.is_whitespace() && (first || last || !matches!(c, ' ' | '\u{3000}'));
+            // An accent with no letter to be on.
+            let bare = matches!(before, ' ' | '/') && !c.is_control() && c.encode_utf8(&mut [0; 4]).cell_width() == 0;
+            if c.is_control() || space || (unseen(c) && !joins) || bare {
                 out.extend(c.escape_unicode());
-            } else if c == '\\' {
+                before = ' ';
+                continue;
+            }
+            if c == '\\' {
                 // Or a name that has `\u{a}` written in it would look like one with a line break.
                 out.push_str("\\\\");
             } else {
@@ -101,6 +110,7 @@ pub fn name(n: &OsStr) -> String {
             before = c;
         }
         part.invalid().iter().for_each(|b| out.push_str(&format!("\\x{b:02x}")));
+        at += part.invalid().len();
     }
     out
 }
@@ -261,6 +271,8 @@ mod tests {
         assert_eq!(keep_ends("one/two/three/four/file.so", 22), "one/two/…/four/file.so");
         assert_eq!(keep_ends("one/two/three/four/file.so", 14), "one/…/file.so");
         assert_eq!(keep_ends("one/incremental-1/x/file.so", 20), "one/incre…/x/file.so");
+        // Spaces at an end, and accents with no letter below them.
+        assert_eq!(["backup ", " a  b", "x /y", "\u{301}report", "a/\u{301}\u{302}", "é"].map(|n| name(OsStr::new(n))), ["backup\\u{20}", "\\u{20}a  b", "x\\u{20}/y", "\\u{301}report", "a/\\u{301}\\u{302}", "é"]);
         assert_eq!(keep_ends("one/two/three/four/file.so", 9), "…/file.so");
         assert!((1..30).all(|w| keep_ends("one/two/three/four/file.so", w).chars().count() <= w));
         let builds = ["v/target/lanes/one/debug/build/lib.so", "v/target/lanes/two/debug/build/lib.so", "v/x"].map(String::from);

@@ -89,6 +89,8 @@ FAULTS = [
     ("items that do not fit are not counted", "src/ui/simple.rs", "        if left > 0 {\n", "        if false {\n"),
     ("a locked item seems to come back", "src/tree.rs", "let goes = self.reach(goes);", "let goes = { let _ = goes; self.reach(items) };"),
     ("a file with a name elsewhere seems to come back", "src/tree.rs", "users.iter().all(|u| goes.has(u.item) && !elsewhere.contains(&u.item)), 0,", "users.iter().all(|u| goes.has(u.item)), 0,"),
+    ("a space at the end of a name is not seen", "src/text.rs", "(first || last || !matches!", "(first || !matches!"),
+    ("an accent with no letter is not seen", "src/text.rs", "(unseen(c) && !joins) || bare {", "(unseen(c) && !joins) || bare && false {"),
     ("what stays with a file outside seems to come back", "src/ui/simple.rs", "share.with_all.saturating_sub(share.frees)", "size - share.frees"),
     ("the last copy seems to stay", "src/ui/simple.rs", "share.with_all.saturating_sub(share.frees)", "share.maybe"),
     ("the simple view hides files in a flat list", "src/ui/list.rs", "self.show_hidden || self.simple || !self.tree.name(i)", "self.show_hidden || !self.tree.name(i)"),
