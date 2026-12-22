@@ -268,12 +268,17 @@ impl LastNames {
         removed.map(|()| went)
     }
 
+    /// Who lists the open files of trdu can keep this one for a moment, as in `in_use`.
     fn heard(events: &std::fs::File, id: libc::c_int) -> bool {
+        let mut p = libc::pollfd { fd: events.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         // The watch, what happened, and two more numbers. No name comes for a file.
         let mut all = [[0_u32; 4]; 64];
         loop {
             let size = unsafe { libc::read(events.as_raw_fd(), (&raw mut all).cast(), size_of_val(&all)) };
             if size <= 0 {
+                if unsafe { libc::poll(&raw mut p, 1, 3) } > 0 {
+                    continue;
+                }
                 return false;
             }
             let new = &all[..size as usize / size_of_val(&all[0])];
@@ -580,6 +585,29 @@ mod tests {
         // On a busy machine the moment can be a long one, but not every time.
         assert!((0..3).any(|_| wrong() == 0));
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// The same for a file that goes.
+    #[test]
+    fn a_list_of_open_files_keeps_no_data() {
+        let path = sample("gone");
+        let folder = open_root(&CString::new(path.parent().unwrap().as_os_str().as_bytes()).unwrap()).unwrap();
+        let name = CString::new(path.file_name().unwrap().as_bytes()).unwrap();
+        let names = LastNames::start();
+        let kept = || std::thread::scope(|s| {
+            let asks = s.spawn(|| (0..50_000).filter(|_| {
+                std::fs::write(&path, "x").unwrap();
+                drop(File::open(&path).unwrap());
+                names.remove(folder.as_raw_fd(), &name).unwrap() != Some(true)
+            }).count());
+            let list = || while !asks.is_finished() {
+                let open = std::fs::read_dir("/proc/self/fd").unwrap().flatten();
+                open.for_each(|f| drop(std::fs::metadata(f.path())));
+            };
+            std::thread::scope(|s| (0..4).for_each(|_| drop(s.spawn(list))));
+            asks.join().unwrap()
+        });
+        assert!((0..3).any(|_| kept() == 0));
     }
 
     /// A user can have used up what the kernel allows. The file goes anyway.

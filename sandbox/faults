@@ -50,6 +50,7 @@ FAULTS = [
     ("data that goes with an open copy counts as freed", "src/tree.rs", "p.open |= open;", "p.open |= open && false;"),
     ("a file of another user is never open", "src/look.rs", "None => flag::UNCHECKED,\n        };", "None => return,\n        };"),
     ("who lists open files has them open", "src/sys.rs", "for wait in [0, 1, 2] {", "for wait in [0] {"),
+    ("who lists open files keeps what goes", "src/sys.rs", "libc::poll(&raw mut p, 1, 3) } > 0", "libc::poll(&raw mut p, 1, 0) } > 0"),
     ("a signal ends trdu when a file is opened just then", "src/sys.rs", "    set(F_SETSIG, libc::SIGURG).ok()?;\n", "    let _ = F_SETSIG;\n"),
     ("trdu takes itself for another program", "src/look.rs", "(st.stx_nlink > 1).then(", "(st.stx_nlink > u32::MAX - 1).then("),
     ("a file that was saved again is forgotten", "src/look.rs", "Some(Look::replaced_by(&st))", "{ let _ = Look::replaced_by(&st); None }"),
