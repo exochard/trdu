@@ -477,7 +477,14 @@ fn what_comes_into_a_folder_on_the_way_does_not_go() {
         let when = format!("round {round}: {out:?}");
         if let [m] = &moved[..] {
             assert!(out.gone.len() == 1 && out.kept_count == 0 && !root.join("item").exists(), "{when}");
-            assert_eq!(names(&m.path()), asked.into_iter().map(|(path, id)| (m.path().join(path.strip_prefix(root.join("item")).unwrap()), id)).collect(), "{when}");
+            let asked: BTreeMap<_, _> = asked.into_iter().map(|(path, id)| (m.path().join(path.strip_prefix(root.join("item")).unwrap()), id)).collect();
+            // Who was on the way into the folder already can still write there after the last look.
+            // What was there before the move is noticed.
+            let (there, changed, went) = (names(&m.path()), changed_last(&m.path()), fs::symlink_metadata(m.path()).unwrap());
+            assert!(asked.keys().all(|path| there.contains_key(path)), "{when}");
+            for (path, _) in there.iter().filter(|(path, id)| asked.get(*path) != Some(id)) {
+                assert!(changed[path] >= (went.ctime(), went.ctime_nsec()), "{path:?} {when}");
+            }
         } else {
             caught[round % 3] += 1;
             assert!(out.gone.is_empty() && out.stopped == (round % 3 == 2) && out.kept_count == !out.stopped as u64, "{when}");
