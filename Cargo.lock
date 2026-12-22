@@ -1483,7 +1483,7 @@ dependencies = [
  "lexopt",
  "libc",
  "ratatui",
- "unicode-width",
+ "unicode-segmentation",
 ]
 
 [[package]]

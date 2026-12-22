@@ -666,40 +666,33 @@ impl App {
 
     /// Asks before a delete. `yes` counts only while every line of this is on the screen.
     fn question(&self, buf: &mut Buffer, area: Rect, victims: &[Victim], sum: &Together, yes: bool, rest: &Rest) {
-        let paths: Vec<String> = victims.iter().take(8).map(|v| {
+        let paths: Vec<String> = victims.iter().map(|v| {
             let slash = if self.tree.entry(v.item).is_dir() { "/" } else { "" };
             format!("{}{slash}", text::name(v.path.as_os_str()))
         }).collect();
-        let longest = paths.iter().map(|p| width(p)).max().unwrap_or(0);
+        let longest = paths.iter().take(8).map(|p| width(p)).max().unwrap_or(0);
         let columns = (longest + 16).clamp(64, 110).min(area.width);
         let room = columns.saturating_sub(4) as usize;
         let rest = [("Stays  ", ", shared with ", &rest.shared), ("Open   ", ", ", &rest.open), ("Locked ", ", ", &rest.locked)];
         let rest: Vec<_> = rest.into_iter().filter(|(.., (size, _))| *size > 0).collect();
-        // One item is named in full, on as many lines as that takes.
-        let whole = match &paths[..] {
-            [one] => text::wrap(one, room.saturating_sub(12).max(1)),
-            _ => Vec::new(),
-        };
+        let names = text::in_full(&paths, room.saturating_sub(12).max(1), text::keep_ends);
         // What has to be there: the names, the sizes, the buttons and the frame.
         let extra = rest.len();
-        let shown = victims.len().min(8).min((area.height as usize).saturating_sub(6 + extra));
-        let names = shown.max(whole.len());
-        let spare = (area.height as usize).saturating_sub(names + (victims.len() > shown) as usize + extra + 4);
+        let left = (area.height as usize).saturating_sub(6 + extra);
+        let shown = if victims.len() == 1 { left.min(1) } else { text::fitting_in(&names[..victims.len().min(8)], left) };
+        let taken: usize = names[..shown].iter().map(Vec::len).sum();
+        let spare = (area.height as usize).saturating_sub(taken + (victims.len() > shown) as usize + extra + 4);
 
         let mut lines = Vec::new();
         if spare >= 3 {
             lines.push(Line::styled(text::keep_end(&text::name(self.tree.root.as_os_str()), room), SOFT));
         }
-        for (v, path) in victims.iter().zip(&paths).take(shown) {
+        for (v, name) in victims.iter().zip(&names).take(shown) {
             let size = text::disk(self.tree.disk(self.tree.entry(v.item)), self.tree.at_most(v.item));
-            let path = match whole.split_first() {
-                Some((first, _)) => first.clone(),
-                None => text::keep_ends(path, room.saturating_sub(12)),
-            };
-            let gap = room.saturating_sub(text::width(&path) + text::width(&size));
-            lines.push(Line::from(vec![Span::styled(path, BOLD), Span::raw(" ".repeat(gap)), Span::raw(size)]));
+            let gap = room.saturating_sub(text::width(&name[0]) + text::width(&size));
+            lines.push(Line::from(vec![Span::styled(name[0].clone(), BOLD), Span::raw(" ".repeat(gap)), Span::raw(size)]));
+            lines.extend(name[1..].iter().map(|part| Line::styled(part.clone(), BOLD)));
         }
-        lines.extend(whole.iter().skip(1).map(|part| Line::styled(part.clone(), BOLD)));
         if victims.len() > shown {
             lines.push(Line::raw(format!("and {} more", text::exact((victims.len() - shown) as u64))));
         }

@@ -1,9 +1,11 @@
 //! How sizes, counts, dates and names are written.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use ratatui::buffer::CellWidth;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Never wider than nine columns.
 pub fn size(bytes: u64) -> String {
@@ -115,9 +117,10 @@ fn unseen(c: char) -> bool {
         | '\u{ffa0}' | '\u{fe00}'..='\u{fe0f}' | '\u{fff0}'..='\u{fffb}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
 }
 
-/// Columns a text takes on the screen.
+/// Columns a text takes on the screen. It is drawn one character after the other, so letters that
+/// are narrower together count one by one.
 pub fn width(s: &str) -> usize {
-    s.width()
+    s.graphemes(true).map(|part| part.cell_width() as usize).sum()
 }
 
 /// The end of a long path matters more than its start.
@@ -125,10 +128,9 @@ pub fn keep_end(s: &str, columns: usize) -> String {
     if width(s) <= columns {
         return s.to_owned();
     }
-    // Measured as a whole: some characters are wider together than one by one.
-    let room = columns.saturating_sub(1);
-    let starts = s.char_indices().filter(|(_, c)| c.width() != Some(0)).map(|(at, _)| at);
-    let from = starts.rev().take_while(|at| width(&s[*at..]) <= room).last().unwrap_or(s.len());
+    let mut left = columns.saturating_sub(1);
+    let fits = |part: &(usize, &str)| left.checked_sub(width(part.1)).map(|l| left = l).is_some();
+    let from = s.grapheme_indices(true).rev().take_while(fits).last().map_or(s.len(), |(at, _)| at);
     format!("…{}", &s[from..])
 }
 
@@ -138,9 +140,9 @@ pub fn keep_start(s: &str, columns: usize) -> String {
 }
 
 /// How many bytes from the start fit in this many columns.
-fn fitting(s: &str, columns: usize) -> usize {
-    let ends = s.char_indices().map(|(at, c)| at + c.len_utf8());
-    ends.take_while(|end| width(&s[..*end]) <= columns).last().unwrap_or(0)
+fn fitting(s: &str, mut columns: usize) -> usize {
+    let fits = |part: &(usize, &str)| columns.checked_sub(width(part.1)).map(|left| columns = left).is_some();
+    s.grapheme_indices(true).take_while(fits).last().map_or(0, |(at, part)| at + part.len())
 }
 
 /// All of a text, on as many lines as it takes.
@@ -148,12 +150,27 @@ pub fn wrap(mut s: &str, columns: usize) -> Vec<String> {
     let mut lines = Vec::new();
     while width(s) > columns {
         // At least one character, however narrow the window is.
-        let end = fitting(s, columns).max(s.chars().next().map_or(0, char::len_utf8));
+        let end = fitting(s, columns).max(s.graphemes(true).next().map_or(0, str::len));
         lines.push(s[..end].to_owned());
         s = &s[end..];
     }
     lines.push(s.to_owned());
     lines
+}
+
+/// Names of what is asked about, each on one line. The only one is there in full, on as many lines
+/// as that takes, and so are those that would look the same.
+pub fn in_full(names: &[String], columns: usize, shorten: impl Fn(&str, usize) -> String) -> Vec<Vec<String>> {
+    let short: Vec<String> = names.iter().map(|name| shorten(name, columns)).collect();
+    let mut alike = HashMap::new();
+    short.iter().for_each(|name| *alike.entry(name).or_insert(0) += 1);
+    let lines = |(name, short): (&String, &String)| if names.len() == 1 || alike[short] > 1 { wrap(name, columns) } else { vec![short.clone()] };
+    names.iter().zip(&short).map(lines).collect()
+}
+
+/// How many of these names have all their lines among the first ones.
+pub fn fitting_in(names: &[Vec<String>], mut lines: usize) -> usize {
+    names.iter().take_while(|name| lines.checked_sub(name.len()).map(|left| lines = left).is_some()).count()
 }
 
 /// Shortens paths that are read below each other. Two that would look the same are shown
@@ -173,6 +190,9 @@ pub fn keep_apart(paths: &[String], columns: usize) -> Vec<String> {
 
 /// Shortens a path in the middle: where it starts and what it is called tell files apart.
 pub fn keep_ends(path: &str, columns: usize) -> String {
+    if let Some(folder) = path.strip_suffix('/').filter(|f| !f.is_empty()) {
+        return keep_ends(folder, columns.saturating_sub(1)) + "/";
+    }
     let parts: Vec<&str> = path.split('/').collect();
     if width(path) <= columns || parts.len() < 3 {
         return keep_end(path, columns);
@@ -245,5 +265,13 @@ mod tests {
         // A line break, and a name that has the sign for it written out.
         assert_ne!(name(OsStr::new("a\nb")), name(OsStr::new("a\\u{a}b")));
         assert_eq!((keep_end("abcdef", 4), keep_end("abc", 3)), ("…def".into(), "abc".into()));
+        // Two letters that are one column together are drawn on two.
+        assert_eq!((width("لا"), wrap("لالا.mov", 4)), (2, vec!["لالا".to_owned(), ".mov".to_owned()]));
+        // A folder keeps its name too.
+        assert_eq!(keep_ends("projects-from-the-old-laptop/photos-original/", 24), "…laptop/photos-original/");
+        let alike = ["backup-of-database-2024-01-15.tar.gz", "backup-of-database-2024-02-15.tar.gz", "other"].map(String::from);
+        let shown = in_full(&alike, 23, |name, columns| if width(name) > columns { keep_start(name, columns) } else { name.to_owned() });
+        assert_eq!(shown[2], ["other"]);
+        assert_eq!((shown[0].concat(), shown[1].concat()), (alike[0].clone(), alike[1].clone()));
     }
 }

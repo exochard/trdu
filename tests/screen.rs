@@ -281,6 +281,60 @@ fn a_question_that_does_not_fit_cannot_be_answered() {
     assert!(answered > 100 && refused > 100, "{answered} {refused}");
 }
 
+/// Two items never look the same in the question, however little room there is for them.
+#[test]
+fn the_question_tells_items_apart() {
+    let mut s = Screen::new("apart", false);
+    let r = s.root.clone();
+    let old = "projects-archive-from-the-old-laptop-before-reinstall-2024";
+    let pairs = [
+        [format!("{old}/photos-original"), format!("{old}/cache")],
+        ["models/llama-3-70b-instruct-q4".into(), "models/llama-3-70b-instruct-q8".into()],
+        ["backup-of-database-of-the-shop-2024-01-15.tar.gz".into(), "backup-of-database-of-the-shop-2024-02-15.tar.gz".into()],
+    ];
+    for (n, name) in pairs.iter().flatten().enumerate() {
+        let file = if name.ends_with("gz") { r.join(name) } else { r.join(name).join("x") };
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, vec![7; (100 + n) << 10]).unwrap();
+    }
+    s.app = App::new(scan(&r, &Options::default(), &Progress::default()).unwrap(), false);
+    let mut looked = 0;
+    for [a, b] in &pairs {
+        // Marked in their folder, and asked about from above.
+        let folder = a.split_once('/').map(|(folder, _)| folder);
+        for name in folder.into_iter().chain(folder.is_none().then_some(&a[..])).chain(folder.is_none().then_some(&b[..])) {
+            s.key(KeyCode::Home);
+            while s.app.tree.name(s.app.selected().unwrap()) != name {
+                s.press("j");
+            }
+            match folder {
+                Some(_) => s.key(KeyCode::Right),
+                None => s.press(" "),
+            };
+        }
+        if folder.is_some() {
+            s.press("  ");
+            s.key(KeyCode::Left);
+        }
+        for (width, height) in (40..=110).step_by(5).flat_map(|w| [12, 20, 40].map(|h| (w, h))) {
+            s.show(width, height);
+            s.press("d");
+            let text = s.show(width, height);
+            if text.contains("  yes  ") && !text.contains("and 1 more") {
+                let rows: Vec<&str> = text.lines().map(|l| l.trim_matches('"').trim()).collect();
+                let joined: String = rows.iter().flat_map(|l| l.split("  ").filter(|part| !part.contains("iB"))).map(str::trim).collect();
+                let end = |name: &str| name.rsplit(['/', '-']).next().unwrap().to_owned();
+                let whole = |name: &str| joined.contains(name.rsplit('/').next().unwrap()) || joined.contains(&format!("{}/", end(name)));
+                assert!(whole(a) && whole(b) || joined.contains("01-15") && joined.contains("02-15"), "{width}x{height} {a} {b}\n{text}");
+                looked += 1;
+            }
+            s.press("\x1b");
+        }
+        s.press("\x1b");
+    }
+    assert!(looked > 100, "{looked}");
+}
+
 /// Two names that differ only where a short window would cut them.
 #[test]
 fn the_question_names_the_whole_file() {
