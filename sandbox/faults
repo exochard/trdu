@@ -138,6 +138,7 @@ FAULTS = [
     ("the folder with the trash goes to the trash", "src/trash.rs", "if v.identity.is_folder() && self.held_by(&bin).contains(&tree.identity(v.item)) {", "if false {"),
     ("the trash at home goes to another one", "src/trash.rs", "let folders = home.iter().chain([bin])", "let folders = home.iter().take(0).chain([bin])"),
     ("something else comes back from the trash", "src/trash.rs", "Ok(now) if now.id == self.identity => {}", "Ok(_) => {}"),
+    ("what was thrown away twice goes back to the first place", "src/trash.rs", ".from.is_some_and(|from| own != Some(from)) {", ".from.is_some_and(|from| own != Some(from) && false) {"),
     ("what took its name in the trash comes back", "src/trash.rs", "is_ok_and(|now| now.id != self.identity) {", "is_ok_and(|now| now.id != self.identity && false) {"),
     ("what is not in the trash is not told apart", "src/trash.rs", "return Err(other(\"not in the trash any more\")),", "return Err(changed()),"),
     ("the note of something in the trash goes", "src/trash.rs", ".open().ok().filter(|_| gone)?;", ".open().ok().filter(|_| gone || true)?;"),

@@ -182,6 +182,15 @@ impl Bin {
     }
 
     /// Reads a note, which any program may have written.
+    /// The note of a thing in the trash, or an empty one.
+    fn note_of(&self, info: &OwnedFd, name: &[u8]) -> Note {
+        // Notes are short. The file of one can be anything.
+        let mut note = Vec::new();
+        let read = note_name(name).and_then(|name| sys::open_file(info.as_raw_fd(), &name)).map(std::fs::File::from);
+        let read = read.and_then(|file| if file.metadata()?.is_file() { file.take(64 << 10).read_to_end(&mut note) } else { Ok(0) });
+        read.map_or_else(|_| Note::default(), |_| self.read(&note))
+    }
+
     fn read(&self, note: &[u8]) -> Note {
         let mut lines = note.split(|b| *b == b'\n').map(|l| l.trim_ascii());
         if lines.next() != Some(b"[Trash Info]") {
@@ -498,13 +507,7 @@ impl Bins {
         let mut notes = HashMap::new();
         for (dir, bin) in &bins {
             let Ok((_, info)) = bin.open() else { continue };
-            for (i, _) in tree.children(*dir) {
-                // Notes are short. The file of one can be anything.
-                let mut note = Vec::new();
-                let read = note_name(tree.name(i).as_bytes()).and_then(|name| sys::open_file(info.as_raw_fd(), &name)).map(std::fs::File::from);
-                let read = read.and_then(|file| if file.metadata()?.is_file() { file.take(64 << 10).read_to_end(&mut note) } else { Ok(0) });
-                notes.insert(i, read.map_or_else(|_| Note::default(), |_| bin.read(&note)));
-            }
+            notes.extend(tree.children(*dir).map(|(i, _)| (i, bin.note_of(&info, tree.name(i).as_bytes()))));
         }
         Ok(Contents { tree, bins, notes })
     }
@@ -544,6 +547,11 @@ impl Moved {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(other("not in the trash any more")),
             _ => return Err(changed()),
         }
+        // It can have come back and gone to the trash again, from another place.
+        let own = self.bin.read(&self.bin.note(&self.from)).from;
+        if self.bin.note_of(&info, self.name.as_bytes()).from.is_some_and(|from| own != Some(from)) {
+            return Err(other("from another folder now"));
+        }
         let (Some(folder), Some(was)) = (self.from.parent(), self.from.file_name()) else { return Err(denied()) };
         let to = sys::walk_path(folder).map_err(|e| match e.raw_os_error() {
             Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP) => other("its folder is gone"),
@@ -558,7 +566,7 @@ impl Moved {
         // Something else can have taken its name in the trash after the look.
         if Found::at(&to, &was).is_ok_and(|now| now.id != self.identity) {
             let back = sys::rename_new(&to, &was, &files, &name);
-            return Err(if back.is_err() && Found::at(&to, &was).is_ok() { other("another one is there now") } else { changed() });
+            return Err(if back.is_err() && Found::at(&to, &was).is_ok() { other("another one came back") } else { changed() });
         }
         let _ = sys::unlink(info.as_raw_fd(), &note_name(self.name.as_bytes())?, 0);
         Ok(())

@@ -241,6 +241,12 @@ fn what_cannot_go_back_stays_in_the_trash() {
     let before = names(&r);
     let why = |m: &Moved| m.put_back().unwrap_err().to_string();
     assert_eq!(why(&taken), "another one is there now");
+    // Somebody put it back, moved it and threw it away again.
+    let note = fs::read_to_string(gone.note()).unwrap();
+    fs::write(gone.note(), "[Trash Info]\nPath=/elsewhere/x\n").unwrap();
+    assert_eq!(why(&gone), "from another folder now");
+    assert!(gone.path().exists() && gone.note().exists());
+    fs::write(gone.note(), note).unwrap();
     assert_eq!(why(&gone), "its folder is gone");
     assert_eq!(why(&away), "its folder is gone");
     let untouched = changed_last(&r);
