@@ -2,7 +2,7 @@
 
 True Disk Usage: a disk browser for the Linux terminal, with the keys of ncdu.
 
-![trdu started in a terminal: a folder opened, two marked, the question before a delete, and the advanced view](docs/trdu.gif)
+![trdu started in a terminal: a folder opened, two marked, moved to the trash and put back, and the advanced view](docs/trdu.gif)
 
 On btrfs and XFS, `cp` does not copy the data (coreutils 9.0 and later): both files use the same
 blocks until one of them changes. `du` and ncdu count such data once per copy. trdu counts it
@@ -31,7 +31,8 @@ you used last. `--simple` and `--advanced` choose one for that run.
 | In both views | |
 | --- | --- |
 | `↑` `↓` `←` `→` or `h` `j` `k` `l` | move, open, go back |
-| `space`, `d` | mark, delete |
+| `space`, `d` | mark, move to the trash or delete |
+| `z`, `T` | undo a move, open the trash |
 | `/` | filter: `cache`, `*.iso`, `>1G`, `>30d`, `!word` |
 | `r`, `?`, `q` | scan again, all keys, quit |
 
@@ -51,7 +52,13 @@ file outside the scan holds the data too.
 
 `d` asks before anything goes. The question names what goes, what that **Frees**, what **Stays**
 because another file uses it, what a program still has **Open** and what is **Locked** in a
-folder you cannot write to. There is no trash and no undo. `trdu -r` switches deleting off.
+folder you cannot write to. The answers are `no`, `trash` and `delete`. `trdu -r` switches all of
+this off.
+
+The trash is the one of your file manager. A move there frees nothing until the trash is emptied,
+and `z` undoes it. `T` lists what is in the trash: there `z` puts an item back, `d` deletes it and
+`e` empties the trash. trdu moves and never copies, so the question says "none" where a disk has
+no trash of its own, such as a btrfs subvolume that is not mounted by itself.
 
 - Only what the scan listed goes. Files made since then stay, and so do mounts and btrfs
   subvolumes inside a folder.
