@@ -194,8 +194,12 @@ impl App {
 
     /// Path below the folder on the screen.
     pub(crate) fn path_here(&self, i: Item) -> String {
-        let (path, here) = (self.tree.path(i), self.tree.dir_path(self.dir));
-        text::name(path.strip_prefix(&here).unwrap_or(&path).as_os_str())
+        self.path_from(self.dir, i)
+    }
+
+    pub(crate) fn path_from(&self, dir: u32, i: Item) -> String {
+        let (path, from) = (self.tree.path(i), self.tree.dir_path(dir));
+        text::name(path.strip_prefix(&from).unwrap_or(&path).as_os_str())
     }
 
     /// True while the selected item shares data and nobody has looked up with whom.
@@ -207,15 +211,15 @@ impl App {
         let Some(item) = self.selected() else { return };
         let (frees, maybe) = self.tree.frees(item);
         let stays = self.tree.disk(self.tree.entry(item)).saturating_sub(frees + maybe);
-        let (with, unseen) = if stays + maybe > 0 { self.used_by(&[item]) } else { Default::default() };
+        let (with, unseen) = if stays + maybe > 0 { self.used_by(&[item], self.dir) } else { Default::default() };
         self.about = Some(About { item, stays, with, unseen });
     }
 
-    /// Who else uses the data of these items, as seen from this folder.
-    fn used_by(&self, items: &[Item]) -> (Vec<(String, u64)>, u64) {
+    /// Who else uses the data of these items, as seen from this folder. Names start at `from`.
+    fn used_by(&self, items: &[Item], from: u32) -> (Vec<(String, u64)>, u64) {
         let (who, unseen) = self.tree.holders(items, |u| if self.flat { u } else { self.tree.child_holding(self.dir, u) });
         let name = |i: Item| {
-            let mut path = self.path_here(i);
+            let mut path = self.path_from(from, i);
             // A copy with the same name is told apart by its folder.
             let twin = items.iter().any(|of| self.tree.name(*of) == self.tree.name(i));
             let folder = path.rfind('/').map(|at| at + 1).filter(|_| twin);
@@ -588,7 +592,8 @@ impl App {
         let first = |names: Vec<String>| names.first().map_or(String::new(), |name| format!("{name}{}", more(names.len())));
         let all = self.tree.together(&items);
         let shared = all.disk.saturating_sub(all.frees + all.maybe);
-        let with = if shared > 0 { self.used_by(&items).0 } else { Vec::new() };
+        let from = if self.simple { self.names_from(&victims) } else { ROOT };
+        let with = if shared > 0 { self.used_by(&items, from).0 } else { Vec::new() };
         let goes = self.tree.without(&items, &locked);
         let sum = self.tree.together(&goes);
         let (open, files) = self.tree.open(&goes);
@@ -598,7 +603,7 @@ impl App {
         let rest = Rest {
             shared: (shared, first(with.into_iter().map(|(name, _)| name).collect())),
             open: (open, first(programs)),
-            locked: (held, first(folders.into_iter().map(|i| self.path_here(i)).filter(|name| !name.is_empty()).collect())),
+            locked: (held, first(folders.into_iter().map(|i| self.path_from(from, i)).filter(|name| !name.is_empty()).collect())),
         };
         if !self.marks.is_empty() {
             self.marked = sum;

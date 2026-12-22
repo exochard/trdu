@@ -177,9 +177,14 @@ pub fn wrap(mut s: &str, columns: usize) -> Vec<String> {
     lines
 }
 
-/// Names of what is asked about, each on one line. The only one is there in full, on as many lines
-/// as that takes, and so are those that would look the same.
-pub fn in_full(names: &[String], columns: usize, shorten: impl Fn(&str, usize) -> String) -> Vec<Vec<String>> {
+/// Names of what is asked about: all in full if there are `room` lines for that, or each on one
+/// line. The only one is always there in full, on as many lines as that takes, and so are those
+/// that would look the same.
+pub fn in_full(names: &[String], columns: usize, room: usize, shorten: impl Fn(&str, usize) -> String) -> Vec<Vec<String>> {
+    let whole: Vec<Vec<String>> = names.iter().take(room + 1).map(|name| wrap(name, columns)).collect();
+    if whole.len() == names.len() && whole.iter().map(Vec::len).sum::<usize>() <= room {
+        return whole;
+    }
     let short: Vec<String> = names.iter().map(|name| shorten(name, columns)).collect();
     let mut alike = HashMap::new();
     short.iter().for_each(|name| *alike.entry(name).or_insert(0) += 1);
@@ -266,13 +271,13 @@ mod tests {
         let shown: std::collections::HashSet<String> = look_alike.iter().map(|n| name(OsStr::from_bytes(n))).collect();
         assert_eq!(shown.len(), look_alike.len(), "{shown:?}");
         assert_eq!(name(OsStr::new("日本 é می\u{200c}روم")), "日本 é می\u{200c}روم");
+        // Spaces at an end, and accents with no letter below them.
+        assert_eq!(["backup ", " a  b", "x /y", "\u{301}report", "a/\u{301}\u{302}", "é"].map(|n| name(OsStr::new(n))), ["backup\\u{20}", "\\u{20}a  b", "x\\u{20}/y", "\\u{301}report", "a/\\u{301}\\u{302}", "é"]);
         assert_eq!(keep_end("日本語日本語", 7), "…日本語");
         assert_eq!(keep_ends("one/two/three/four/file.so", 26), "one/two/three/four/file.so");
         assert_eq!(keep_ends("one/two/three/four/file.so", 22), "one/two/…/four/file.so");
         assert_eq!(keep_ends("one/two/three/four/file.so", 14), "one/…/file.so");
         assert_eq!(keep_ends("one/incremental-1/x/file.so", 20), "one/incre…/x/file.so");
-        // Spaces at an end, and accents with no letter below them.
-        assert_eq!(["backup ", " a  b", "x /y", "\u{301}report", "a/\u{301}\u{302}", "é"].map(|n| name(OsStr::new(n))), ["backup\\u{20}", "\\u{20}a  b", "x\\u{20}/y", "\\u{301}report", "a/\\u{301}\\u{302}", "é"]);
         assert_eq!(keep_ends("one/two/three/four/file.so", 9), "…/file.so");
         assert!((1..30).all(|w| keep_ends("one/two/three/four/file.so", w).chars().count() <= w));
         let builds = ["v/target/lanes/one/debug/build/lib.so", "v/target/lanes/two/debug/build/lib.so", "v/x"].map(String::from);
@@ -293,8 +298,11 @@ mod tests {
         // A folder keeps its name too.
         assert_eq!(keep_ends("projects-from-the-old-laptop/photos-original/", 24), "…laptop/photos-original/");
         let alike = ["backup-of-database-2024-01-15.tar.gz", "backup-of-database-2024-02-15.tar.gz", "other"].map(String::from);
-        let shown = in_full(&alike, 23, keep_both);
+        let shown = in_full(&alike, 23, 0, keep_both);
         assert_eq!(shown[2], ["other"]);
         assert_eq!((shown[0].concat(), shown[1].concat()), (alike[0].clone(), alike[1].clone()));
+        let long = ["the-first-of-two-long-names.txt", "another-long-name-here.txt"].map(String::from);
+        assert_eq!(in_full(&long, 20, 4, keep_both).iter().map(|n| n.concat()).collect::<Vec<_>>(), long);
+        assert_eq!(in_full(&long, 20, 3, keep_both), long.each_ref().map(|n| vec![keep_both(n, 20)]));
     }
 }

@@ -279,16 +279,20 @@ fn a_question_that_does_not_fit_cannot_be_answered() {
     let mut s = Screen::new("fit", false);
     for simple in [true, false] {
         s.app.show_simple(simple);
-        fits_or_is_not_answered(&mut s);
+        fits_or_is_not_answered(&mut s, simple);
     }
 }
 
-fn fits_or_is_not_answered(s: &mut Screen) {
+fn fits_or_is_not_answered(s: &mut Screen, simple: bool) {
     let (mut answered, mut refused) = (0, 0);
     for (width, height) in (1..=90).step_by(7).flat_map(|w| (1..=30).map(move |h| (w, h))) {
         s.show(width, height);
         s.send(KeyCode::Char('d'));
-        let complete = ["Delete big/?", " 600.0 KiB", "Frees", "  no  ", "  yes  "].iter().all(|w| s.show(width, height).contains(w));
+        let text = s.show(width, height);
+        let complete = ["Delete big/?", "Frees", "  no  ", "  yes  "].iter().all(|w| text.contains(w));
+        // "On disk", "Frees" where it has a column, and the sum below.
+        let sizes = if simple && width >= 52 { 3 } else { 2 };
+        assert_eq!(text.matches(" 600.0 KiB").count(), if complete { sizes } else { 0 }, "{width}x{height}\n{text}");
         s.app.key(KeyEvent::from(KeyCode::Char('y')));
         s.show(width, height);
         let action = s.app.key(KeyEvent::from(KeyCode::Enter));
@@ -737,6 +741,18 @@ fn free_space_is_that_of_the_same_disk() {
     s.press("d");
     let text = s.show(100, 24);
     assert!(text.contains("Delete disk/big?") && text.contains("Frees  1.0 GiB") && !text.contains("after"), "{text}");
+    // One item here and one there.
+    s.press("\x1b");
+    s.key(KeyCode::Home);
+    while s.app.tree.name(s.app.selected().unwrap()) != "small" {
+        s.press("j");
+    }
+    s.press(" ");
+    for simple in [true, false] {
+        s.app.show_simple(simple);
+        let text = s.show(100, 24);
+        assert!(text.contains("2 marked") && !text.contains("after"), "{text}");
+    }
     drop(s);
     common::unmount(&scanned.join("disk"));
     common::unmount(&scanned);
@@ -865,4 +881,102 @@ fn switching_the_view_keeps_the_file_in_a_flat_list() {
     s.press("v");
     assert_eq!(at(&s), Path::new("zzz"));
     assert!(s.show(100, 24).contains("zzz"));
+}
+
+/// The names in a question without the sizes, and all lines of one name together.
+fn names_asked_about(text: &str) -> String {
+    let rows = text.lines().map(|l| l.trim_matches('"').trim());
+    rows.flat_map(|l| l.split("  ").filter(|part| !part.contains("iB"))).map(str::trim).collect()
+}
+
+/// Two folders with the same names in them: the question says which one it is about, or it cannot
+/// be answered.
+#[test]
+fn the_question_says_in_which_folder() {
+    let mut s = Screen::new("where", false);
+    let r = s.root.clone();
+    let folder = "client-bravo/website-production";
+    for (client, kib) in [("client-alpha/website-production", 800), (folder, 900)] {
+        fs::create_dir_all(r.join(client)).unwrap();
+        fs::write(r.join(client).join("database.sql"), vec![7; kib << 10]).unwrap();
+        fs::write(r.join(client).join("other.sql"), vec![7; 100 << 10]).unwrap();
+    }
+    s.app = App::new(scan(&r, &Options::default(), &Progress::default()).unwrap(), false);
+    s.press("ll/>1K !cache !node_modules !dist\n");
+    let mut answered = 0;
+    for (keys, name) in [("k", "database.sql"), ("  ", "other.sql")] {
+        s.press(keys);
+        for simple in [true, false] {
+            s.app.show_simple(simple);
+            for (width, height) in (40..=120).step_by(4).flat_map(|w| [10, 14, 20, 30].map(|h| (w, h))) {
+                s.show(width, height);
+                s.press("d");
+                let text = s.show(width, height);
+                if text.contains("  yes  ") {
+                    let names = names_asked_about(&text);
+                    // The other view starts every name at the scanned folder.
+                    let whole = if simple { names.contains(&format!("{}/{folder}", r.display())) } else { keys == "  " || names.contains(folder) };
+                    assert!(whole, "{width}x{height}\n{text}");
+                    assert!(names.contains(name) || text.contains("and 1 more"), "{width}x{height}\n{text}");
+                    answered += 1;
+                }
+                s.press("\x1b");
+            }
+        }
+    }
+    assert!(answered > 200, "{answered}");
+}
+
+/// Marked in two folders, the names start at the scanned one, and so does the line at the top.
+#[test]
+fn names_in_a_question_start_where_the_first_line_says() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut s = Screen::new("start", false);
+    let r = s.root.clone();
+    fs::hard_link(r.join("big/deep/c.log"), r.join("big/kept")).unwrap();
+    fs::write(r.join("big/deep/own"), vec![7; 50 << 10]).unwrap();
+    fs::set_permissions(r.join("big/deep"), fs::Permissions::from_mode(0o500)).unwrap();
+    s.app = App::new(scan(&r, &Options::default(), &Progress::default()).unwrap(), false);
+    // mid/node_modules and big/deep, asked about in big.
+    s.press("jlj h");
+    s.key(KeyCode::Home);
+    s.press("ljj ");
+    assert!(s.show(100, 24).contains("2 marked"), "{}", s.show(100, 24));
+    for simple in [true, false] {
+        s.app.show_simple(simple);
+        s.press("d");
+        let text = s.show(100, 24);
+        assert!(text.contains(&format!("{}", r.display())), "{text}");
+        assert!(!simple || text.lines().next().unwrap().contains(&format!("\" {}  ", r.display())), "{text}");
+        assert!(text.contains("mid/node_modules/") && text.contains("big/deep/"), "{text}");
+        assert!(text.contains("shared with big/kept") && text.contains("KiB, big/deep "), "{text}");
+        s.press("\x1b");
+    }
+    fs::set_permissions(r.join("big/deep"), fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// Where the other view has room for a whole name, the simple one takes more lines for it.
+#[test]
+fn the_simple_question_cuts_no_name_without_need() {
+    let mut s = Screen::new("cut", false);
+    let r = s.root.clone();
+    let names = ["2019-summer-in-greece-ORIGINALS", "2023-summer-in-sicily-copies"].map(|n| format!("holiday-photos-from-the-camera-of-anna-{n}.zip"));
+    for (n, kib) in names.iter().zip([900, 800]) {
+        fs::write(r.join(n), vec![7; kib << 10]).unwrap();
+    }
+    s.app = App::new(scan(&r, &Options::default(), &Progress::default()).unwrap(), false);
+    s.press("  ");
+    for (width, height) in (56..=120).step_by(4).flat_map(|w| [20, 24, 30].map(|h| (w, h))) {
+        let asked = [false, true].map(|simple| {
+            s.app.show_simple(simple);
+            s.show(width, height);
+            s.press("d");
+            let text = s.show(width, height);
+            s.press("\x1b");
+            text
+        });
+        for n in &names {
+            assert!(names_asked_about(&asked[1]).contains(n) || !names_asked_about(&asked[0]).contains(n), "{width}x{height}\n{}", asked[1]);
+        }
+    }
 }

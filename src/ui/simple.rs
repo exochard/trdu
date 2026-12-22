@@ -133,26 +133,36 @@ impl App {
         if victims.iter().all(|v| v.path.starts_with(&here)) { self.dir } else { ROOT }
     }
 
-    /// Where this is, how large, and how much is free.
+    /// The path in the first line, if there is no room for all of it there.
+    fn long_path(&self, columns: u16) -> Option<String> {
+        let path = text::name(self.tree.full_path(self.space_of()).as_os_str());
+        (text::width(&path) > columns as usize).then_some(path)
+    }
+
+    /// Where this is, how large, and how much is free. A question needs the whole path, and what
+    /// was looked for has no part in it.
     fn path_line(&self, buf: &mut Buffer, area: Rect) {
         let area = Rect { x: area.x + 1, width: area.width - 2, height: 1, ..area };
-        let dir = self.space_of();
+        let (dir, asks) = (self.space_of(), matches!(self.dialog, Some(Dialog::Confirm { .. })));
         let t = &self.tree.dirs[dir as usize].totals;
-        let (size, (free, style)) = (text::disk(t.disk, t.at_most), self.free_after());
+        let (mut size, (free, style)) = (text::disk(t.disk, t.at_most), self.free_after());
         let found = match self.note() {
-            note if note.is_empty() || dir != self.dir => String::new(),
+            note if note.is_empty() || asks => String::new(),
             // The list says that too.
             note => format!("   {}", note.trim_end_matches(", 0 found")),
         };
         // What was looked for matters more than the free space, and that more than half a path.
         let path = text::name(self.tree.full_path(dir).as_os_str());
-        let taken = text::width(&size) + text::width(&found) + 2;
         let all = area.width as usize;
+        if asks && text::width(&path) + 2 + text::width(&size) > all {
+            size.clear();
+        }
+        let taken = if size.is_empty() { 0 } else { text::width(&size) + text::width(&found) + 2 };
         let (now, after) = free.split_once(", ").unwrap_or((&free, ""));
         let after = after.replace("after", "free after");
         let fits = |free: &&str, path: usize| taken + path + 2 + text::width(free) <= all;
         // Before the path gets shorter, the free space does.
-        let part = if found.is_empty() { text::width(&path).min(16) } else { all };
+        let part = if asks { text::width(&path) } else if found.is_empty() { text::width(&path).min(16) } else { all };
         let short = [&after, now].into_iter().find(|free| !free.is_empty() && fits(free, part));
         let free = [&free, &after, now].into_iter().find(|free| fits(free, text::width(&path))).or(short).unwrap_or_default();
         let room = all.saturating_sub(taken + if free.is_empty() { 0 } else { text::width(free) + 2 });
@@ -250,11 +260,14 @@ impl App {
         let (frees_width, block_at) = if area.width >= 52 { columns(area.width) } else { (0, 14) };
         let place = Rect { x: area.x + block_at, width: area.width.saturating_sub(block_at + 1), height: 1, ..area };
         let room = place.width.saturating_sub(2).max(1) as usize;
-        let end = self.answer(sum, rest, yes, area.width.saturating_sub(2) as usize);
-        // The title and a free line, the names, a free line, and what comes of it.
-        let free = (area.height as usize).saturating_sub(3 + end.len());
+        let columns = area.width.saturating_sub(2);
+        let end = self.answer(sum, rest, yes, columns as usize);
+        let folder = self.long_path(columns).map_or(Vec::new(), |path| [text::wrap(&path, columns.max(1) as usize), vec![String::new()]].concat());
+        // The title and a free line, the folder and one more if the first line has no room for it,
+        // the names, a free line, and what comes of it.
+        let free = (area.height as usize).saturating_sub(3 + folder.len() + end.len());
         let shorten = |name: &str, columns| if name.trim_end_matches('/').contains('/') { text::keep_ends(name, columns) } else { text::keep_both(name, columns) };
-        let names = text::in_full(&victims.iter().map(name).collect::<Vec<_>>(), room, shorten);
+        let names = text::in_full(&victims.iter().map(name).collect::<Vec<_>>(), room, free, shorten);
         let all: usize = names.iter().map(Vec::len).sum();
         // One line says how many more there are.
         let shown = if all > free { text::fitting_in(&names, free.saturating_sub(1)) } else { names.len() };
@@ -273,8 +286,10 @@ impl App {
             [_] => "Delete 1 item?".into(),
             _ => format!("Delete {} items?", text::exact(victims.len() as u64)),
         };
-        window(buf, area, &title, "Esc cancel", Color::Red, std::iter::repeat_n(Line::default(), head + taken + 1).chain(end).collect());
-        let mut y = area.y + 1 + head as u16 / 2;
+        let top = folder.len() as u16;
+        let folder = folder.into_iter().map(|part| Line::styled(part, SOFT));
+        window(buf, area, &title, "Esc cancel", Color::Red, folder.chain(std::iter::repeat_n(Line::default(), head + taken + 1)).chain(end).collect());
+        let mut y = area.y + 1 + top + head as u16 / 2;
         buf.set_string(area.x + 12 - width("On disk"), y, "On disk", SOFT);
         if frees_width > 0 {
             buf.set_string(area.x + FREES + frees_width - width("Frees"), y, "Frees", SOFT);
@@ -282,7 +297,7 @@ impl App {
 
         // The largest is first.
         let most = self.tree.disk(self.tree.entry(victims[0].item));
-        y = area.y + 2 + head as u16;
+        y = area.y + 2 + top + head as u16;
         for ((v, share), name) in victims.iter().zip(each).zip(&names).take(shown) {
             let size = self.tree.disk(self.tree.entry(v.item));
             sized(buf, area.x + 1, y, 11, &text::disk(size, self.tree.at_most(v.item)), PLAIN.fg(Color::Reset));

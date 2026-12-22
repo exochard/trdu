@@ -706,11 +706,11 @@ impl App {
         let columns = (longest + 16).clamp(64, 110).min(area.width);
         let room = columns.saturating_sub(4) as usize;
         let answer = self.answer(sum, rest, yes, room);
-        let names = text::in_full(&paths, room.saturating_sub(12).max(1), text::keep_ends);
         // What has to be there: the names, the sizes, the buttons and the frame.
         // Frees, a free line and the buttons are in every answer.
         let extra = answer.len() - 3;
         let left = (area.height as usize).saturating_sub(6 + extra);
+        let names = text::in_full(&paths, room.saturating_sub(12).max(1), left, text::keep_ends);
         let shown = if victims.len() == 1 { left.min(1) } else { text::fitting_in(&names[..victims.len().min(8)], left) };
         let taken: usize = names[..shown].iter().map(Vec::len).sum();
         let spare = (area.height as usize).saturating_sub(taken + (victims.len() > shown) as usize + extra + 4);
