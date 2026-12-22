@@ -17,7 +17,7 @@ use crate::filter::Filter;
 use crate::look::Seen;
 use crate::text;
 use crate::sys::Space;
-use crate::tree::{Item, ROOT, Together, Tree, flag};
+use crate::tree::{Item, ROOT, Share, Together, Tree, flag};
 use crate::volume::{self, Volume};
 pub use list::Sort;
 pub use run::run;
@@ -52,16 +52,6 @@ pub(crate) enum Graph {
     Percent,
     Both,
     Off,
-}
-
-/// What comes back of one of several items.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Share {
-    /// If it goes alone, see `Tree::frees`.
-    pub frees: u64,
-    pub maybe: u64,
-    /// If all of them go: with the last copy, data goes that stays with each one of them.
-    pub with_all: u64,
 }
 
 /// What deleting one item leaves on the disk, and who uses it.
@@ -131,7 +121,7 @@ pub struct App {
     pub(crate) filter: Filter,
     pub(crate) marks: BTreeSet<Item>,
     pub(crate) marked: Together,
-    /// Of more than one marked item, what goes of it with the others (`Share::with_all`).
+    /// `Share::with_all` of more than one marked item.
     pub(crate) with_all: HashMap<Item, u64>,
     /// What is being deleted right now.
     pub(crate) goes: Vec<Item>,
@@ -534,7 +524,7 @@ impl App {
         let items: Vec<Item> = marks.iter().copied().collect();
         self.marked = if items.is_empty() { Together::default() } else { self.tree.together(&items) };
         let outer = self.tree.outermost(&items);
-        self.with_all = if items.len() < 2 { HashMap::new() } else { outer.iter().copied().zip(self.tree.each(&outer, &outer)).collect() };
+        self.with_all = if items.len() < 2 { HashMap::new() } else { outer.iter().copied().zip(self.tree.each(&outer, &outer).iter().map(|s| s.with_all)).collect() };
         self.marks = marks;
     }
 
@@ -613,18 +603,7 @@ impl App {
         if !self.marks.is_empty() {
             self.marked = sum;
         }
-        let share = |(i, with_all): (&Item, u64)| {
-            let dir = self.tree.entry(*i).dir;
-            let has_locked = locked.contains(i) || self.tree.entry(*i).is_dir() && locked.iter().any(|l| self.tree.reached_from(dir, *l));
-            let (frees, maybe) = if has_locked {
-                let can = self.tree.together(&self.tree.without(&[*i], &locked));
-                (can.frees, can.maybe)
-            } else {
-                self.tree.frees(*i)
-            };
-            Share { frees, maybe, with_all }
-        };
-        let each = items.iter().zip(self.tree.each(&items, &goes)).map(share).collect();
+        let each = self.tree.each(&items, &goes);
         self.dialog = Some(Dialog::Confirm { sum, victims, each, yes: false, rest });
     }
 

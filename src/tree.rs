@@ -352,6 +352,16 @@ impl Promises {
     }
 }
 
+/// What comes back of one of several items.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Share {
+    /// If it goes alone, see `Tree::frees`.
+    pub frees: u64,
+    pub maybe: u64,
+    /// If all of them go: with the last copy, data goes that stays with each one of them.
+    pub with_all: u64,
+}
+
 /// Several items taken as one.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Together {
@@ -876,9 +886,9 @@ impl Tree {
         t
     }
 
-    /// For each of these items, how much of its data goes when all of `goes` does (`without`). What
-    /// several of them share counts for each one.
-    pub fn each(&self, items: &[Item], goes: &[Item]) -> Vec<u64> {
+    /// What each of these items gives back when what is in `goes` does (`without`). Data that
+    /// several of them share is in `with_all` of each one.
+    pub fn each(&self, items: &[Item], goes: &[Item]) -> Vec<Share> {
         let mut of_dir: Vec<Option<usize>> = vec![None; self.dirs.len()];
         let mut of_file = HashMap::new();
         for (n, i) in items.iter().enumerate() {
@@ -891,30 +901,37 @@ impl Tree {
             of_dir[n] = of_dir[n].or(of_dir[d.parent as usize]);
         }
         let of = |i: Item| of_file.get(&i).copied().or(of_dir[i.dir as usize]);
-        let mut each = vec![0; items.len()];
-        let mut add = |who: &mut dyn Iterator<Item = Item>, size: u64| {
-            for n in who.filter_map(of).collect::<HashSet<_>>() {
-                each[n] += size;
+        let mut each = vec![Share::default(); items.len()];
+        // `alone` if no one else has it.
+        let mut add = |who: &mut dyn Iterator<Item = Item>, alone: bool, certain: u64, doubt: u64| {
+            let who: HashSet<usize> = who.filter_map(of).collect();
+            let alone = alone && who.len() == 1;
+            for n in who {
+                each[n].with_all += certain + doubt;
+                if alone {
+                    (each[n].frees, each[n].maybe) = (each[n].frees + certain, each[n].maybe + doubt);
+                }
             }
         };
         let goes = self.reach(goes);
         for d in goes.dirs() {
             let own = &self.dirs[d as usize].own;
-            add(&mut std::iter::once(Item { dir: d, at: NO_ENTRY }), own.frees + own.maybe);
+            add(&mut std::iter::once(Item { dir: d, at: NO_ENTRY }), true, own.frees, own.maybe);
         }
         for i in goes.files.iter().filter(|i| !goes.dirs[i.dir as usize] && !self.entry(**i).is_dir() && !self.entry(**i).has(flag::HARD_LINK)) {
             let (certain, doubt) = self.split(*i);
-            add(&mut std::iter::once(*i), certain + doubt);
+            add(&mut std::iter::once(*i), true, certain, doubt);
         }
         for same in self.links.chunk_by(|a, b| (a.dev, a.ino) == (b.dev, b.ino)) {
             if same.iter().filter(|l| goes.has(l.item)).count() >= same[0].names as usize {
-                add(&mut same.iter().map(|l| l.item), same[0].disk);
+                let doubt = if same.iter().any(|l| l.unchecked) { same[0].disk } else { same[0].at_most };
+                add(&mut same.iter().map(|l| l.item), true, same[0].disk - doubt, doubt);
             }
         }
         let elsewhere = self.with_names_elsewhere();
         pieces(&self.shared, |start, end, users| {
             if users.iter().any(|u| goes.has(u.item)) && Self::keeper(users, &|i| goes.has(i) && !elsewhere.contains(&i)).is_none() {
-                add(&mut users.iter().map(|u| u.item), end - start);
+                add(&mut users.iter().map(|u| u.item), users.iter().all(|u| goes.has(u.item) && !elsewhere.contains(&u.item)), 0, end - start);
             }
         });
         each

@@ -8,10 +8,10 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
 use super::draw::{BOLD, Keys, PLAIN, SOFT, back, right, sized, width, window};
-use super::{App, Dialog, Rest, Share};
+use super::{App, Dialog, Rest};
 use crate::delete::Victim;
 use crate::text;
-use crate::tree::{Item, ROOT, Together, flag};
+use crate::tree::{Item, ROOT, Share, Together, flag};
 
 /// Ground and text for data that comes back, that may come back, and that stays.
 type Shades = [Style; 3];
