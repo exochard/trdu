@@ -1171,12 +1171,15 @@ fn what_could_not_be_moved_back_is_said_and_can_be_undone() {
         let (mut out, moved) = s.app.bins.take(&s.app.tree, &victims, &Default::default(), &mut |_, _| Answer::Skip);
         out.gone.clear();
         out.kept = vec![("big".into(), "changed since the scan, in the trash now".into())];
-        out.kept_count = 1;
+        out.kept_count = 3;
         s.app.trashed(&victims, out, moved.clone(), 0);
         let text = s.show(100, 24);
         assert!(["Not moved", "changed since the scan, in the trash now", "Moved big/ to the trash, 0 B freed"].iter().all(|w| text.contains(w)), "{text}");
         let small = s.show(44, 16);
         assert!(small.contains("changed since the scan, in the trash now"), "{small}");
+        let low = s.show(44, 8);
+        assert!(low.contains("and 2 more") && low.contains("Moved big/ to the trash"), "what became of it matters most: {low}");
+        s.show(100, 24);
         s.press("\x1b");
         assert!(matches!(s.press("z"), Action::PutBack(m, _) if m == moved));
         moved[0].put_back().unwrap();

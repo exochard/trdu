@@ -795,7 +795,8 @@ impl App {
                 for (path, why) in &out.kept {
                     let (path, why) = (text::name(path.as_os_str()), Span::styled(format!("  {why}"), Style::new().fg(Color::Red)));
                     // The reason gets a line of its own if the path needs all of the first one.
-                    let apart = text::width(&path) + text::width(&why.content) > room;
+                    let left = room.saturating_sub(text::width(&why.content));
+                    let apart = text::width(&path) > left && shown > 1;
                     if listed > 0 && lines.len() + 1 + apart as usize > shown {
                         break;
                     }
@@ -803,7 +804,7 @@ impl App {
                     if apart {
                         lines.extend([Line::raw(text::keep_ends(&path, room)), Line::from(why)]);
                     } else {
-                        lines.push(Line::from(vec![Span::raw(path), why]));
+                        lines.push(Line::from(vec![Span::raw(text::keep_ends(&path, left.max(16))), why]));
                     }
                 }
                 if out.kept_count > listed {
