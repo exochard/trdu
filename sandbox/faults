@@ -2,7 +2,8 @@
 """Takes each safety check of a delete away, one at a time, and expects a test to fail.
 
 Works on a copy in tmp/, and every test runs in the sandbox. Run it after a change to the
-code that deletes: sandbox/faults [words of one check]
+code that deletes: sandbox/faults [words of one check]. AT_ONCE=1 leaves more of the machine to
+others.
 """
 import os, queue, re, shutil, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
@@ -10,7 +11,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 COPY = REPO / "tmp" / "faults"
-TESTS = ["stays", "delete", "stays_random", "delete_random", "screen", "program"]
+TESTS = ["stays", "delete", "trash", "stays_random", "delete_random", "screen", "program"]
 FAULTS = [
     ("the scanned folder is not recognised again", "src/delete.rs", "if (here.dev, here.ino) != (self.dev, self.ino) {", "if false {"),
     ("no check that it is the same item", "src/delete.rs", "let same = tree.is(item, (now.dev, now.ino, now.folder), now.born);", "let same = true;"),
@@ -24,12 +25,12 @@ FAULTS = [
     ("what was to stay goes", "src/delete.rs", "if same && !was_to_stay {", "if same && (!was_to_stay || true) {"),
     ("mounts inside are not mentioned", "src/delete.rs", "tree.entry(item).is_dir() && tree.reached_from(dir, *i)", "false && tree.reached_from(dir, *i)"),
     ("the last name goes though it was said to stay", "src/delete.rs", "if last && self.stays", "if false && self.stays"),
-    ("files are not looked at again for the question", "src/ui/mod.rs", "        self.tree.update(&[], seen);\n        let there", "        drop(seen);\n        let there"),
+    ("files are not looked at again for the question", "src/ui/mod.rs", "        self.tree.update(&[], Vec::new(), seen);\n        let there", "        drop(seen);\n        let there"),
     ("files that share with the chosen ones are not looked at", "src/look.rs", "    let more = look_at(tree, others, [], true, threads, progress);", "    let more = look_at(tree, others.into_iter().filter(|_| false).collect(), [], true, threads, progress);"),
     ("copies that are gone still keep the data", "src/delete.rs", "if self.keepers.lose_with(item, None) {", "if self.keepers.lose_with(item, None) && false {"),
     ("copies may change while others are looked at", "src/delete.rs", "let changed = self.keepers.changed();", "let changed: HashSet<Item> = self.keepers.changed().into_iter().filter(|_| false).collect();"),
     ("a new folder with the old name goes", "src/delete.rs", "match Identity::of(&st) == level.here {", "match Identity::of(&st).folder {"),
-    ("a mount made during the delete goes unnoticed", "src/delete.rs", "if self.base().watch.changed() {", "if self.base().watch.changed() && false {"),
+    ("a mount made during the delete goes unnoticed", "src/delete.rs", "if self.base().is_old() {", "if self.base().is_old() && false {"),
     ("a folder that is being emptied can be mounted elsewhere", "src/delete.rs", "self.apart = apart.into_iter()", "self.apart = apart.into_iter().filter(|_| false)"),
     ("any change of a copy is small", "src/look.rs", "*lost > stays / 1024", "*lost > *stays"),
     ("a copy that is gone answers for its data", "src/look.rs", "for k in keepers {\n", "for k in keepers {\n                keeper = keeper.or(Some(k.item));\n"),
@@ -48,6 +49,7 @@ FAULTS = [
     ("data that a file shares with itself is freed for certain", "src/look.rs", "(sum(&|l| !l.open && (l.twice || !at_once)),", "(sum(&|l| !l.open && !at_once),"),
     ("data that goes with an open copy counts as freed", "src/tree.rs", "p.open |= open;", "p.open |= open && false;"),
     ("a file of another user is never open", "src/look.rs", "None => flag::UNCHECKED,\n        };", "None => return,\n        };"),
+    ("who lists open files has them open", "src/sys.rs", "for wait in [0, 1, 2] {", "for wait in [0] {"),
     ("a signal ends trdu when a file is opened just then", "src/sys.rs", "    set(F_SETSIG, libc::SIGURG).ok()?;\n", "    let _ = F_SETSIG;\n"),
     ("trdu takes itself for another program", "src/look.rs", "(st.stx_nlink > 1).then(", "(st.stx_nlink > u32::MAX - 1).then("),
     ("a file that was saved again is forgotten", "src/look.rs", "Some(Look::replaced_by(&st))", "{ let _ = Look::replaced_by(&st); None }"),
@@ -62,8 +64,8 @@ FAULTS = [
     ("a rescan does not ask small files", "src/scan.rs", "if path != whole {", "if path != whole && false {"),
     ("what cannot be removed is promised", "src/ui/mod.rs", "self.tree.without(&items, &locked)", "self.tree.without(&items, &Default::default())"),
     ("a rescan only asks files as large as the new data", "src/tree.rs", "self.private(*i) > 0 &&", "self.private(*i) > 100 << 10 &&"),
-    ("what is left is not looked at again", "src/look.rs", "    look_at(tree, tree.around(&|i| gone.has(i), &[], HashMap::new()), left,", "    look_at(tree, Vec::new(), left.into_iter().filter(|_| gone.has(Item { dir: 0, at: 0 }) && false),"),
-    ("yes can be chosen unseen", "src/ui/mod.rs", "*yes = self.asked.get() && !*yes,", "*yes = !*yes,"),
+    ("what is left is not looked at again", "src/look.rs", "    look_at(tree, tree.around(&|i| i.at == NO_ENTRY || gone.has(i), &shared, numbers), left,", "    look_at(tree, tree.around(&|i| i.at == NO_ENTRY && gone.has(i), &shared, numbers), left.into_iter().filter(|_| false),"),
+    ("an answer can be chosen unseen", "src/ui/mod.rs", "KeyCode::Enter if !self.asked.get() => {}", "KeyCode::Enter if false => {}"),
     ("-r is ignored", "src/main.rs", "&a.scan, a.read_only,", "&a.scan, 0,"),
     ("typing ahead answers", "src/ui/run.rs", "            typed_before(terminal)?;\n", ""),
     ("typing ahead answers a question that comes into view later", "src/ui/run.rs", "asked = app.asked.get();", "asked = app.dialog.is_some();"),
@@ -72,13 +74,13 @@ FAULTS = [
     ("what is below a folder that cannot be read is promised", "src/look.rs", "    if !seen.shut.is_empty() {", "    if false {"),
     ("a paste is taken for keys", "src/ui/run.rs", "    execute!(io::stdout(), EnableBracketedPaste)?;\n", "    let _ = EnableBracketedPaste;\n"),
     ("a rescan decides mounts on its own", "src/scan.rs", "Mounts::read(whole, opt.one_mount)", "Mounts::read(if whole.exists() { &path } else { whole }, opt.one_mount)"),
-    ("j answers the question", "src/ui/mod.rs", "KeyCode::Char('h' | 'l') | KeyCode::Left | KeyCode::Right | KeyCode::Tab => *yes", "KeyCode::Char('h' | 'l' | 'j') | KeyCode::Left | KeyCode::Right | KeyCode::Tab => *yes"),
+    ("j answers the question", "src/ui/mod.rs", "                KeyCode::Char('h' | 'l') | KeyCode::Left | KeyCode::Right | KeyCode::Tab => {", "                KeyCode::Char('h' | 'l' | 'j') | KeyCode::Left | KeyCode::Right | KeyCode::Tab => {"),
     ("symlinks on the way are followed", "src/sys.rs", "libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)", "libc::O_PATH | libc::O_DIRECTORY)"),
     ("mounts are entered", "src/delete.rs", "if from.mount != to.mount {", "if false {"),
     ("subvolumes are entered", "src/delete.rs", "} else if from.dev != to.dev {", "} else if false {"),
     ("folders mounted elsewhere are emptied", "src/delete.rs", "self.mounted.get(&(to.dev, to.ino))", "self.mounted.get(&(0, to.ino))"),
     ("a stop is not heard", "src/delete.rs", "load(Ordering::Relaxed);\n        self.out.stopped\n", "load(Ordering::Relaxed);\n        false\n"),
-    ("yes counts without the question of the simple view", "src/ui/simple.rs", "|| area.width < 40 {", "|| area.width < 40 {\n            self.asked.set(true);"),
+    ("an answer counts without the question of the simple view", "src/ui/simple.rs", "|| area.width < 40 {", "|| area.width < 40 {\n            self.asked.set(true);"),
     ("what goes on another disk makes space on this one", "src/ui/draw.rs", "if counts { (sum.frees, sum.maybe) }", "if counts || true { (sum.frees, sum.maybe) }"),
     ("the simple view shows the space of another disk", "src/ui/mod.rs", "_ if !self.simple => ROOT,", "_ if !self.simple || true => ROOT,"),
     ("a long name is cut in the question", "src/text.rs", "if names.len() == 1 || alike[short] > 1 {", "if alike[short] > 1 {"),
@@ -91,7 +93,8 @@ FAULTS = [
     ("a file with a name elsewhere seems to come back", "src/tree.rs", "users.iter().all(|u| goes.has(u.item) && !elsewhere.contains(&u.item)), 0,", "users.iter().all(|u| goes.has(u.item)), 0,"),
     ("a narrow question does not say in which folder", "src/ui/simple.rs", "let folder = self.long_path(columns).map_or(Vec::new(), |path|", "let folder = self.long_path(columns).filter(|_| false).map_or(Vec::new(), |path|"),
     ("a filter hides in which folder", "src/ui/simple.rs", "note if note.is_empty() || asks => String::new(),", "note if note.is_empty() => String::new(),"),
-    ("the first line names another folder than the question", "src/ui/simple.rs", "let (dir, asks) = (self.space_of(),", "let (dir, asks) = (self.dir,"),
+    ("the first line names another folder than the question", "src/ui/simple.rs", "self.tree.full_path(self.space_of())", "self.tree.full_path(self.dir)"),
+    ("the first line has the size of another folder", "src/ui/simple.rs", "let (dir, asks) = (self.space_of(),", "let (dir, asks) = (self.dir,"),
     ("who keeps data is named from another folder", "src/ui/mod.rs", "self.used_by(&items, from)", "self.used_by(&items, self.dir)"),
     ("what is locked is named from another folder", "src/ui/mod.rs", "self.path_from(from, i)).filter", "self.path_here(i)).filter"),
     ("a name is cut though there is room for it", "src/text.rs", "map(Vec::len).sum::<usize>() <= room {", "map(Vec::len).sum::<usize>() <= room && false {"),
@@ -99,7 +102,7 @@ FAULTS = [
     ("one item on this disk is enough to add the others", "src/ui/draw.rs", "self.marks.iter().all(same)", "self.marks.iter().any(same)"),
     ("a space at the end of a name is not seen", "src/text.rs", "(first || last || !matches!", "(first || !matches!"),
     ("an accent with no letter is not seen", "src/text.rs", "(unseen(c) && !joins) || bare {", "(unseen(c) && !joins) || bare && false {"),
-    ("read-only writes which view was used", "src/ui/run.rs", "app.simple != before && read_only == 0", "app.simple != before"),
+    ("read-only writes which view was used", "src/ui/run.rs", "app.simple != before && !app.read_only", "app.simple != before"),
     ("the view is written through a link", "src/ui/run.rs", "libc::O_NOFOLLOW | libc::O_NONBLOCK", "libc::O_NONBLOCK"),
     ("trdu waits for a pipe in place of the view", "src/ui/run.rs", "libc::O_NOFOLLOW | libc::O_NONBLOCK", "libc::O_NOFOLLOW"),
     ("what stays with a file outside seems to come back", "src/ui/simple.rs", "share.with_all.saturating_sub(share.frees)", "size - share.frees"),
@@ -107,8 +110,69 @@ FAULTS = [
     ("the simple view hides files in a flat list", "src/ui/list.rs", "self.show_hidden || self.simple || !self.tree.name(i)", "self.show_hidden || !self.tree.name(i)"),
     ("another view selects another file", "src/ui/mod.rs", "self.path_here(i).split('/').any(|name| name.starts_with('.'))", "self.path_here(i).starts_with('/')"),
     ("shared data is not mentioned in the simple view", "src/ui/simple.rs", "text::matters(frees + maybe, self.tree.disk(e)) => \"shared\"", "text::matters(frees + maybe, self.tree.disk(e)) => \"\""),
-    ("yes counts without the question on the screen", "src/ui/mod.rs", "if !self.asked.get() => {}", "if false => {}"),
     ("Frees counts what stays behind a mount", "src/tree.rs", "if self.dirs[i].apart {", "if false {"),
+    ("something else goes to the trash than was asked about", "src/trash.rs", "map_err(here)? != v.identity {", "map_err(here)? != v.identity && false {"),
+    ("what took the name at the last moment stays in the trash", "src/trash.rs", "let same = if now.as_ref().is_ok_and(|now| *now == v.identity) {", "let same = if true {"),
+    ("what is in a folder is not looked at before a move", "src/trash.rs", "        only_scanned(base, tree, v, (&parent, &name), progress, true)?;\n", ""),
+    ("what comes into a folder at the last moment goes to the trash", "src/trash.rs", "let looked = same.and_then(|()| only_scanned(base, tree, v, (&files, &new), progress, false));", "let looked = same;"),
+    ("what changed at the last moment is not moved back", "src/trash.rs", "return match sys::rename_new(&files, &new, &parent, &name) {", "return match Err::<(), _>(denied()) {"),
+    ("nobody is told what has no place to go back to", "src/trash.rs", "Err(_) if Found::at(&files, &new).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) => {", "Err(gone) if gone.kind() == io::ErrorKind::NotFound => {"),
+    ("the list does not have what took the place", "src/ui/run.rs", ".chain(swapped).chain(notes)", ".chain(swapped.take(0)).chain(notes)"),
+    ("nobody is told what could not be moved back", "src/trash.rs", "Err(_) => Ok((moved, Some(e))),", "Err(_) => Err((path, e)),"),
+    ("a stop during a move looks like the end", "src/trash.rs", "                    out.stopped = true;\n                    break;\n", "                    continue;\n"),
+    ("a trash that cannot be written is taken", "src/trash.rs", "if sys::removable(&own(folder, on)?) != Removable::All {", "if own(folder, on).is_err() {"),
+    ("a folder with new files goes to the trash", "src/trash.rs", "else { return Err(here(other(\"holds files made after the scan\"))) };", "else { continue };"),
+    ("a folder with a replaced file goes to the trash", "src/trash.rs", "Err(e) if e.kind() != io::ErrorKind::NotFound => return Err((path(), e)),", "Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err((path(), e)),"),
+    ("a folder with another disk in it goes to the trash", "src/trash.rs", "        base.check(tree, &above, &now, item).map_err(here)?;\n        let shut", "        let shut"),
+    ("a folder that cannot be emptied later goes to the trash", "src/trash.rs", "let shut = sys::removable(&fd) == Removable::None;", "let shut = false;"),
+    ("a stop is not heard before a move", "src/trash.rs", "            out.stopped |= progress.stop.load(Ordering::Relaxed);\n", ""),
+    ("a mount made during a move goes unnoticed", "src/trash.rs", "            if base.is_old() {", "            if base.is_old() && false {"),
+    ("something in the trash is replaced", "src/sys.rs", "new.as_ptr(), libc::RENAME_NOREPLACE)", "new.as_ptr(), 0)"),
+    ("a note in the trash is replaced", "src/sys.rs", "libc::O_CREAT | libc::O_EXCL", "libc::O_CREAT | libc::O_TRUNC"),
+    ("others can read what is in the trash", "src/sys.rs", "libc::mkdirat(at.as_raw_fd(), name.as_ptr(), 0o700)", "libc::mkdirat(at.as_raw_fd(), name.as_ptr(), 0o755)"),
+    ("a trash on another disk is taken", "src/trash.rs", "if place_of(&st) != on || ours &&", "if ours &&"),
+    ("a part of the trash can be on another disk", "src/trash.rs", "if place_of(&st) == on && st.stx_uid == sys::me() { Ok(folder) }", "if st.stx_uid == sys::me() { Ok(folder) }"),
+    ("others can take away what is in the trash", "src/trash.rs", "is_ok_and(|st| st.stx_mode as u32 & libc::S_ISVTX != 0)", "is_ok()"),
+    ("the trash goes to the trash", "src/trash.rs", "if self.around(&from).is_some() {", "if false {"),
+    ("the folder with the trash goes to the trash", "src/trash.rs", "if v.identity.is_folder() && self.held_by(&bin).contains(&tree.identity(v.item)) {", "if false {"),
+    ("the trash at home goes to another one", "src/trash.rs", "let folders = home.iter().chain([bin])", "let folders = home.iter().take(0).chain([bin])"),
+    ("something else comes back from the trash", "src/trash.rs", "Ok(now) if now.id == self.identity => {}", "Ok(_) => {}"),
+    ("what took its name in the trash comes back", "src/trash.rs", "is_ok_and(|now| now.id != self.identity) {", "is_ok_and(|now| now.id != self.identity && false) {"),
+    ("what is not in the trash is not told apart", "src/trash.rs", "return Err(other(\"not in the trash any more\")),", "return Err(changed()),"),
+    ("the note of something in the trash goes", "src/trash.rs", ".open().ok().filter(|_| gone)?;", ".open().ok().filter(|_| gone || true)?;"),
+    ("the note of something with a part gone goes", "src/trash.rs", ".ok().filter(|name| name.iter().count() == 1)?;", ".ok()?;"),
+    ("the note of the next one with its name goes", "src/ui/run.rs", "filter(|v| !to_trash && gone.contains(&v.item));", "filter(|_| !to_trash);"),
+    ("a note without an end is read", "src/trash.rs", "file.take(64 << 10)", "file.take(64 << 20)"),
+    ("a note leads out of its disk", "src/trash.rs", "                Some(_) => return None,\n", "                Some(_) => path,\n"),
+    ("a note leads up", "src/trash.rs", "matches!(c, Component::RootDir | Component::Normal(_))", "!matches!(c, Component::CurDir)"),
+    ("a note writes on the screen", "src/trash.rs", "deleted: deleted.filter(|d| is_date(d))", "deleted: deleted.filter(|d| is_date(d) || true)"),
+    ("all of the disk is read for the trash", "src/trash.rs", "top.to_owned(), top, Some(&only), opt, progress)", "top.to_owned(), top, None.or(Some(&only).filter(|_| false)), opt, progress)"),
+    ("the trash of another disk is listed", "src/trash.rs", "tops.filter(|bin| is_there(bin, &|id| id == m.id))", "tops.filter(|bin| is_there(bin, &|_| true))"),
+    ("the question offers the trash for what is locked", "src/trash.rs", "if let Some(i) = locked.iter().min() {", "if let Some(i) = locked.iter().min().filter(|_| false) {"),
+    ("the question offers the trash for what holds another disk", "src/trash.rs", "if let Some(i) = tree.apart_in(items) {", "if let Some(i) = tree.apart_in(items).filter(|_| false) {"),
+    ("a mount that was left out does not count as another disk", "src/tree.rs", "self.item_of(d) } else { skipped(d) })", "self.item_of(d) } else { skipped(d).filter(|_| false) })"),
+    ("the question offers the trash for the folder that holds it", "src/trash.rs", "if holders.contains(&tree.identity(*i)) {", "if false {"),
+    ("the question does not know that there is no trash", "src/trash.rs", "                Err(why) => return Err(why.clone()),\n", "                Err(_) => continue,\n"),
+    ("the trash is chosen though there is none", "src/ui/mod.rs", "KeyCode::Char('t') if Choice::Trash.is_there(trash) =>", "KeyCode::Char('t') =>"),
+    ("the answer for the trash moves something though there is none", "src/ui/mod.rs", "                KeyCode::Enter if !choice.is_there(trash) => {}\n", ""),
+    ("the keys for the trash delete where there is none", "src/ui/mod.rs", "if trash.is_some() { &[Choice::No, Choice::Trash, Choice::Delete] }", "if matches!(trash, Some(Ok(_))) { &[Choice::No, Choice::Trash, Choice::Delete] }"),
+    ("a move to the trash seems to free something", "src/ui/draw.rs", "            Some(Dialog::Confirm { choice: Choice::Trash, .. }) => (Together::default(), false),\n", ""),
+    ("a move under way seems to free something", "src/ui/draw.rs", "None if self.moves => (Together::default(), false),", "None if self.moves && false => (Together::default(), false),"),
+    ("trash means delete", "src/ui/run.rs", "delete_shown(terminal, app, victims, true, opt)", "delete_shown(terminal, app, victims, false, opt)"),
+    ("read-only undoes a move", "src/ui/mod.rs", "KeyCode::Char('z') if self.read_only =>", "KeyCode::Char('z') if self.read_only && false =>"),
+    ("read-only puts back", "src/ui/shelf.rs", "        if self.read_only {\n            self.message", "        if false {\n            self.message"),
+    ("another look at the trash reads the whole disk", "src/ui/run.rs", "Action::Rescan(_) if app.shelf.is_some() =>", "Action::Rescan(_) if app.shelf.is_some() && false =>"),
+    ("the list does not know what became of the trash", "src/ui/run.rs", "if left == Left::Back && !touched.is_empty() {", "if false {"),
+    ("what is in the way of an undo is not listed", "src/ui/run.rs", "                    touched.push(m.from.clone());\n", ""),
+    ("data shared with the trash is not counted", "src/trash.rs", "        if there.is_empty() {", "        if there.len() < usize::MAX {"),
+    ("what the trash may free is certain", "src/trash.rs", "Together { maybe: most.saturating_sub(alone.frees).max(alone.maybe), ..alone }", "Together { frees: most, maybe: 0, ..alone }"),
+    ("the question does not know what is in the trash", "src/ui/mod.rs", ".map(|()| self.bins.once_emptied(&self.tree, &items, sum));", ".map(|()| sum);"),
+    ("a disk mounted later has no trash", "src/tree.rs", "        self.mounts.retain(|old| new.mounts.iter().all(|m| m.id != old.id));\n        self.mounts.extend(new.mounts);\n", ""),
+    ("a disk with the number of another has no trash", "src/tree.rs", "        self.mounts.retain(|old| new.mounts.iter().all(|m| m.id != old.id));\n        self.mounts.extend(new.mounts);\n", "        let known: HashSet<u64> = self.mounts.iter().map(|m| m.id).collect();\n        self.mounts.extend(new.mounts.into_iter().filter(|m| !known.contains(&m.id)));\n"),
+    ("what is in another folder is listed", "src/trash.rs", ".ok().filter(|_| at == dir)?;", ".ok().filter(|_| at <= dir)?;"),
+    ("what moved is listed where it was", "src/trash.rs", "let gone: HashSet<Item> = paths.iter().filter_map(|path| listed.listed(path)).collect();", "let gone: HashSet<Item> = HashSet::new();"),
+    ("what moved is counted without what it shares", "src/look.rs", "&shared, numbers), left,", "&[], numbers), left,"),
+    ("another name that comes back is not counted", "src/look.rs", "&shared, numbers), left,", "&shared, { let _: Numbers = numbers; Numbers::new() }), left,"),
 ]
 
 only = " ".join(sys.argv[1:])
@@ -120,6 +184,7 @@ command = ["cargo", "test", "--lib"] + [a for t in TESTS for a in ("--test", t)]
 
 
 EARLY = "a test program ended early"
+said = {}
 
 
 def copy(n):
@@ -142,6 +207,7 @@ def failing(name, at, only=()):
     if re.search(r"^error(\[|: could not compile)", output, re.M):
         raise RuntimeError(f"does not build: {name}\n{output[-2000:]}")
     failed = sorted(set(re.findall(r"^test (\S+) \.\.\. FAILED", output, re.M)))
+    said[name] = output[output.find("\nfailures:"):][:4000]
     # A signal can end a test program before it says anything.
     return failed or [EARLY] * (ran.returncode != 0)
 
@@ -156,10 +222,10 @@ def without_check(fault):
         # A test that failed by chance passes the second time, and then the others are asked. One
         # that never fails by itself proves nothing.
         for _ in range(3):
-            failed = failing(name, at)
+            failed, first = failing(name, at), said.get(name)
             if not failed or failing(name, at, failed):
                 break
-            print("by chance", f"{name}: {', '.join(failed)}", flush=True)
+            print("by chance", f"{name}: {', '.join(failed)}{first}", flush=True)
             failed = []
         path.write_text(text)
     finally:
@@ -172,7 +238,7 @@ def without_check(fault):
 if failed := failing("every check in place", copy(0)):
     sys.exit(f"these fail with every check in place: {', '.join(failed)}")
 places = queue.Queue()
-for n in range(max(1, min(4, os.cpu_count() // 4))):
+for n in range(int(os.environ.get("AT_ONCE", 0)) or max(1, min(4, os.cpu_count() // 4))):
     places.put(copy(n))
 with ThreadPoolExecutor(places.qsize()) as pool:
     missed = sum(pool.map(without_check, [f for f in FAULTS if only in f[0]]))
