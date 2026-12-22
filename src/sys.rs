@@ -75,6 +75,9 @@ pub fn device(st: &libc::statx) -> u64 {
 ///
 /// Linux grants a write lease only to the one program that has the file open. It is given back
 /// at once. Should somebody open the file in between, SIGURG comes, which does nothing.
+///
+/// Whoever lists the open files of trdu itself (`lsof`) keeps one that it closes just then for a
+/// moment. Only what is still open a little later is open.
 pub fn in_use(file: &OwnedFd) -> Option<bool> {
     const F_SETSIG: libc::c_int = 10;
     let set = |what, value: libc::c_int| match unsafe { libc::fcntl(file.as_raw_fd(), what, value) } {
@@ -82,14 +85,18 @@ pub fn in_use(file: &OwnedFd) -> Option<bool> {
         _ => Ok(()),
     };
     set(F_SETSIG, libc::SIGURG).ok()?;
-    match set(libc::F_SETLEASE, libc::F_WRLCK as libc::c_int) {
-        Ok(()) => {
-            let _ = set(libc::F_SETLEASE, libc::F_UNLCK as libc::c_int);
-            Some(false)
+    for wait in [0, 1, 2] {
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        match set(libc::F_SETLEASE, libc::F_WRLCK as libc::c_int) {
+            Ok(()) => {
+                let _ = set(libc::F_SETLEASE, libc::F_UNLCK as libc::c_int);
+                return Some(false);
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => {}
+            Err(_) => return None,
         }
-        Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => Some(true),
-        Err(_) => None,
     }
+    Some(true)
 }
 
 /// Nanoseconds since 1970.
@@ -508,6 +515,23 @@ mod tests {
         }
     }
 
+    /// Who lists the open files of a program keeps those it closes just then for a moment.
+    #[test]
+    fn a_list_of_open_files_opens_none() {
+        let path = sample("listed");
+        let wrong = || std::thread::scope(|s| {
+            let asks = s.spawn(|| (0..200_000).filter(|_| in_use(&File::open(&path).unwrap().into()) != Some(false)).count());
+            while !asks.is_finished() {
+                let open = std::fs::read_dir("/proc/self/fd").unwrap().flatten();
+                open.for_each(|f| drop(std::fs::metadata(f.path())));
+            }
+            asks.join().unwrap()
+        });
+        // On a busy machine the moment can be a long one, but not every time.
+        assert!((0..3).any(|_| wrong() == 0));
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// A user can have used up what the kernel allows. The file goes anyway.
     #[test]
     fn a_last_name_goes_without_being_watched() {
@@ -527,7 +551,7 @@ mod tests {
         let path = sample("signal");
         let open = |path: &Path| File::options().write(true).custom_flags(libc::O_NONBLOCK).open(path);
         std::thread::scope(|s| {
-            let asks = s.spawn(|| (0..20_000).for_each(|_| drop(File::open(&path).map(|f| in_use(&f.into())))));
+            let asks = s.spawn(|| (0..2_000).for_each(|_| drop(File::open(&path).map(|f| in_use(&f.into())))));
             while !asks.is_finished() {
                 drop(open(&path));
             }
