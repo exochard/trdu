@@ -13,10 +13,11 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::delete::{Base, Outcome, Victim, reason};
 use crate::filter::Filter;
+use crate::look::Seen;
 use crate::text;
 use crate::sys::Space;
 use crate::tree::{Item, ROOT, Together, Tree, flag};
-use crate::volume::Volume;
+use crate::volume::{self, Volume};
 pub use list::Sort;
 pub use run::run;
 
@@ -25,6 +26,8 @@ pub use run::run;
 pub enum Action {
     None,
     Quit,
+    /// Look at these again (`look::before_delete`), then ask about them (`App::ask`).
+    Look(Vec<Victim>),
     Delete(Vec<Victim>),
     /// Read this directory again.
     Rescan(u32),
@@ -36,8 +39,8 @@ pub(crate) enum Dialog {
     Info,
     /// The filesystem of this folder, and what the scan found on it (`Tree::on_filesystem`).
     Disk { volume: Volume, here: (u64, u64) },
-    /// `with` names who else uses what stays.
-    Confirm { victims: Vec<Victim>, sum: Together, yes: bool, with: String },
+    /// `rest` is what does not come back with it, and because of whom.
+    Confirm { victims: Vec<Victim>, sum: Together, yes: bool, rest: Rest },
     /// What could not be deleted, and what was.
     Kept { out: Outcome, done: String },
 }
@@ -71,6 +74,15 @@ impl About {
         let room = columns.saturating_sub(start.len() + end.len()).max(12);
         format!("{start}{}{end}", text::keep_ends(name, room))
     }
+}
+
+/// What a delete does not give back: how much, and a name.
+#[derive(Default)]
+pub struct Rest {
+    /// Other files use it.
+    pub shared: (u64, String),
+    /// Programs have it open.
+    pub open: (u64, String),
 }
 
 /// ` and 8 more` after the first of `n`.
@@ -175,11 +187,6 @@ impl App {
     pub(crate) fn path_here(&self, i: Item) -> String {
         let (path, here) = (self.tree.path(i), self.tree.dir_path(self.dir));
         text::name(path.strip_prefix(&here).unwrap_or(&path).as_os_str())
-    }
-
-    /// A question that deletes is waiting for its answer.
-    pub(crate) fn asks(&self) -> bool {
-        matches!(self.dialog, Some(Dialog::Confirm { .. }))
     }
 
     /// True while the selected item shares data and nobody has looked up with whom.
@@ -405,7 +412,7 @@ impl App {
                 }
                 self.set_marks(marks);
             }
-            KeyCode::Char('d') | KeyCode::Delete => self.ask_delete(),
+            KeyCode::Char('d') | KeyCode::Delete => return self.ask_delete(),
             KeyCode::Char('r') => return Action::Rescan(self.dir),
             KeyCode::Char('b') if !self.shell => self.message = Some("Read-only mode".into()),
             KeyCode::Char('b') => return Action::Shell(self.tree.full_path(self.dir)),
@@ -478,20 +485,19 @@ impl App {
         self.marks = marks;
     }
 
-    fn ask_delete(&mut self) {
+    /// Checks that what is chosen still is what was scanned.
+    fn ask_delete(&mut self) -> Action {
         if self.read_only {
             self.message = Some("Read-only mode".into());
-            return;
+            return Action::None;
         }
         let items: Vec<Item> = if self.marks.is_empty() { self.selected().into_iter().collect() } else { self.marks.iter().copied().collect() };
-        let recounted = self.tree.recount(&items);
         let base = Base::new(&self.tree);
-        if self.tree.set_apart(&base.mounted) || recounted {
+        if self.tree.set_apart(&base.mounted) {
             self.about = None;
             self.set_marks(self.marks.clone());
-            self.list();
+            self.relist();
         }
-        let mut marks = self.marks.clone();
         let mut victims = Vec::new();
         let mut refused = Outcome::default();
         for item in self.tree.outermost(&items) {
@@ -500,48 +506,60 @@ impl App {
                 Ok(identity) => victims.push(Victim { item, path, identity }),
                 Err(e) => {
                     refused.keep(path, reason(&e));
-                    marks.remove(&item);
+                    self.marks.remove(&item);
                 }
             }
         }
-        if self.keeper_is_gone(&items) {
-            return;
-        }
         if refused.kept_count > 0 {
-            // The next `d` asks about the rest.
-            self.set_marks(marks);
-            self.dialog = Some(Dialog::Kept { out: refused, done: String::new() });
-        } else if !victims.is_empty() {
-            victims.sort_by_key(|v| std::cmp::Reverse(self.tree.disk(self.tree.entry(v.item))));
-            let items: Vec<Item> = victims.iter().map(|v| v.item).collect();
-            let sum = self.tree.together(&items);
-            let with = if sum.disk > sum.frees + sum.maybe { self.used_by(&items).0 } else { Vec::new() };
-            let with = with.first().map_or(String::new(), |(name, _)| format!("{name}{}", more(with.len())));
-            self.dialog = Some(Dialog::Confirm { sum, victims, yes: false, with });
+            self.refuse(refused);
+            return Action::None;
         }
+        if victims.is_empty() { Action::None } else { Action::Look(victims) }
     }
 
-    /// Says so when data that was to stay with another file would go, because that file is
-    /// not what it was.
-    pub(crate) fn keeper_is_gone(&mut self, items: &[Item]) -> bool {
-        let Some(keeper) = self.tree.lost_holder(items) else { return false };
-        let mut out = Outcome::default();
-        out.keep(self.tree.path(keeper), "shared, changed since the scan".into());
-        self.goes.clear();
-        self.dialog = Some(Dialog::Kept { out, done: String::new() });
-        true
+    /// The next `d` asks about the rest.
+    fn refuse(&mut self, refused: Outcome) {
+        self.set_marks(self.marks.clone());
+        self.dialog = Some(Dialog::Kept { out: refused, done: String::new() });
     }
 
-    /// Takes what was deleted out of the tree and says so. The user already knows about
-    /// the first `known` things that stayed.
-    pub fn deleted(&mut self, victims: &[Victim], out: Outcome, known: u64) {
+    /// Asks about a delete, with what the new look at the files found.
+    pub fn ask(&mut self, victims: Vec<Victim>, seen: Seen) {
+        self.tree.update(&[], seen);
+        let there = |v: &Victim| !self.tree.entry(v.item).has(flag::GONE);
+        let (mut victims, gone): (Vec<Victim>, Vec<Victim>) = victims.into_iter().partition(there);
+        let mut refused = Outcome::default();
+        for v in gone {
+            self.marks.remove(&v.item);
+            refused.keep(v.path, "changed since the scan".into());
+        }
+        self.about = None;
+        self.set_marks(self.marks.clone());
+        self.relist();
+        if refused.kept_count > 0 {
+            return self.refuse(refused);
+        }
+        victims.sort_by_key(|v| std::cmp::Reverse(self.tree.disk(self.tree.entry(v.item))));
+        let items: Vec<Item> = victims.iter().map(|v| v.item).collect();
+        let first = |names: Vec<String>| names.first().map_or(String::new(), |name| format!("{name}{}", more(names.len())));
+        let sum = self.tree.together(&items);
+        let shared = sum.disk.saturating_sub(sum.frees + sum.maybe);
+        let with = if shared > 0 { self.used_by(&items).0 } else { Vec::new() };
+        let (open, files) = self.tree.open(&items);
+        let programs = if open > 0 { volume::programs_with(&files.iter().map(|i| self.tree.identity(*i)).map(|(dev, ino, _)| (dev, ino)).collect()) } else { Vec::new() };
+        let rest = Rest {
+            shared: (shared, first(with.into_iter().map(|(name, _)| name).collect())),
+            open: (open, first(programs)),
+        };
+        self.dialog = Some(Dialog::Confirm { sum, victims, yes: false, rest });
+    }
+
+    /// Takes what was deleted out of the tree and says so. `seen` is what
+    /// `look::after_delete` found. The user already knows about the first `known` things that
+    /// stayed.
+    pub fn deleted(&mut self, victims: &[Victim], out: Outcome, seen: Seen, known: u64) {
         self.goes.clear();
-        self.tree.lose(&out.missing);
-        let mut freed = self.tree.together(&out.gone);
-        // A file that was cut short after the scan had less to give.
-        let less = out.shrunk.min(freed.frees);
-        (freed.frees, freed.maybe) = (freed.frees - less, freed.maybe.saturating_sub(out.shrunk - less));
-        self.tree.remove(&out.gone);
+        self.tree.update(&[&out.gone[..], &out.missing].concat(), seen);
 
         // The selection stays where it was, or goes to the next item that is left.
         let next = self.rows.iter().skip(self.cursor).chain(self.rows[..self.cursor.min(self.rows.len())].iter().rev());
@@ -570,7 +588,8 @@ impl App {
             _ => format!("{} of {} items", text::exact(went as u64), text::exact(victims.len() as u64)),
         };
         let done = if !out.gone.is_empty() {
-            format!("Deleted {what}, {} freed", text::frees(freed.frees, freed.maybe))
+            let open = if out.open > 0 { format!(", {} open", text::size(out.open)) } else { String::new() };
+            format!("Deleted {what}, {} freed{open}", text::frees(out.frees, out.maybe))
         } else if victims.iter().all(|v| out.missing.contains(&v.item)) {
             "Already gone".into()
         } else {
@@ -583,10 +602,10 @@ impl App {
         }
     }
 
-    /// Puts a fresh scan of `dir` in place.
-    pub fn rescanned(&mut self, dir: u32, new: Tree) {
+    /// Puts a fresh scan of `dir` in place. `seen` is what `look::after_rescan` found.
+    pub fn rescanned(&mut self, dir: u32, new: Tree, seen: Seen) {
         let name = self.selected().map(|i| self.tree.name(i).to_owned());
-        self.tree.replace(dir, new);
+        self.tree.replace(dir, new, seen);
         self.dir = self.tree.nearest(self.dir);
         self.about = None;
         self.set_marks(BTreeSet::new());

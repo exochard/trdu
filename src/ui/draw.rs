@@ -14,7 +14,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Widget};
 
-use super::{App, Dialog, Graph, Sort};
+use super::{App, Dialog, Graph, Rest, Sort};
 use crate::delete::Victim;
 use crate::text;
 use crate::tree::{Entry, Item, ROOT, Together, flag};
@@ -640,7 +640,7 @@ impl App {
                 let title = mount.map_or(String::new(), |m| format!("{}  {}", m.source, m.fstype));
                 window(buf, area, &title, "Esc close", Color::Reset, lines);
             }
-            Some(Dialog::Confirm { victims, sum, yes, with }) => self.question(buf, area, victims, sum, *yes, with),
+            Some(Dialog::Confirm { victims, sum, yes, rest }) => self.question(buf, area, victims, sum, *yes, rest),
             Some(Dialog::Kept { out, done }) => {
                 let shown = (area.height as usize).saturating_sub(5).clamp(1, 12);
                 let mut lines: Vec<Line> = out.kept.iter().take(shown).map(|(path, why)| {
@@ -665,7 +665,7 @@ impl App {
     }
 
     /// Asks before a delete. `yes` counts only while every line of this is on the screen.
-    fn question(&self, buf: &mut Buffer, area: Rect, victims: &[Victim], sum: &Together, yes: bool, with: &str) {
+    fn question(&self, buf: &mut Buffer, area: Rect, victims: &[Victim], sum: &Together, yes: bool, rest: &Rest) {
         let paths: Vec<String> = victims.iter().take(8).map(|v| {
             let slash = if self.tree.entry(v.item).is_dir() { "/" } else { "" };
             format!("{}{slash}", text::name(v.path.as_os_str()))
@@ -673,16 +673,18 @@ impl App {
         let longest = paths.iter().map(|p| width(p)).max().unwrap_or(0);
         let columns = (longest + 16).clamp(64, 110).min(area.width);
         let room = columns.saturating_sub(4) as usize;
-        let stays = sum.disk.saturating_sub(sum.frees + sum.maybe);
+        let rest = [("Stays  ", ", shared with ", &rest.shared), ("Open   ", ", ", &rest.open)];
+        let rest: Vec<_> = rest.into_iter().filter(|(.., (size, _))| *size > 0).collect();
         // One item is named in full, on as many lines as that takes.
         let whole = match &paths[..] {
             [one] => text::wrap(one, room.saturating_sub(12).max(1)),
             _ => Vec::new(),
         };
         // What has to be there: the names, the sizes, the buttons and the frame.
-        let shown = victims.len().min(8).min((area.height as usize).saturating_sub(6 + (stays > 0) as usize));
+        let extra = rest.len();
+        let shown = victims.len().min(8).min((area.height as usize).saturating_sub(6 + extra));
         let names = shown.max(whole.len());
-        let spare = (area.height as usize).saturating_sub(names + (victims.len() > shown) as usize + (stays > 0) as usize + 4);
+        let spare = (area.height as usize).saturating_sub(names + (victims.len() > shown) as usize + extra + 4);
 
         let mut lines = Vec::new();
         if spare >= 3 {
@@ -707,9 +709,9 @@ impl App {
         let most = sum.frees + sum.maybe;
         let frees = if text::matters(sum.frees, most) { text::range(sum.frees, most) } else { text::size(sum.frees) };
         lines.push(Line::from(vec![Span::styled("Frees  ", SOFT), Span::styled(frees, BOLD)]));
-        if stays > 0 {
-            let with = if with.is_empty() { String::new() } else { format!(", shared with {}", text::keep_ends(with, room.saturating_sub(30))) };
-            lines.push(Line::from(vec![Span::styled("Stays  ", SOFT), Span::raw(format!("{}{with}", text::size(stays)))]));
+        for (label, by, (size, name)) in rest {
+            let name = if name.is_empty() { String::new() } else { format!("{by}{}", text::keep_ends(name, room.saturating_sub(30))) };
+            lines.push(Line::from(vec![Span::styled(label, SOFT), Span::raw(format!("{}{name}", text::size(*size)))]));
         }
         if spare >= 1 {
             lines.push(Line::default());

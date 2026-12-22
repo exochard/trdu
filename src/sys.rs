@@ -3,6 +3,7 @@
 use std::ffi::{CStr, CString, OsStr};
 use std::io;
 use std::mem::MaybeUninit;
+use std::ops::Range;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -69,15 +70,55 @@ pub fn device(st: &libc::statx) -> u64 {
     libc::makedev(st.stx_dev_major, st.stx_dev_minor)
 }
 
+/// Does another program have this file open, or mapped into its memory? `None` where nobody says,
+/// as for files of other users.
+///
+/// Linux grants a write lease only to the one program that has the file open. It is given back
+/// at once. Should somebody open the file in between, SIGURG comes, which does nothing.
+pub fn in_use(file: &OwnedFd) -> Option<bool> {
+    const F_SETSIG: libc::c_int = 10;
+    let set = |what, value: libc::c_int| match unsafe { libc::fcntl(file.as_raw_fd(), what, value) } {
+        -1 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    };
+    set(F_SETSIG, libc::SIGURG).ok()?;
+    match set(libc::F_SETLEASE, libc::F_WRLCK as libc::c_int) {
+        Ok(()) => {
+            let _ = set(libc::F_SETLEASE, libc::F_UNLCK as libc::c_int);
+            Some(false)
+        }
+        Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => Some(true),
+        Err(_) => None,
+    }
+}
+
 /// Nanoseconds since 1970.
 pub fn now() -> i128 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i128)
 }
 
+fn nanoseconds(t: libc::statx_timestamp) -> i128 {
+    t.tv_sec as i128 * 1_000_000_000 + t.tv_nsec as i128
+}
+
 /// When a file was made, in nanoseconds since 1970. 0 where the filesystem does not say.
 pub fn born(st: &libc::statx) -> i128 {
-    let known = st.stx_mask & libc::STATX_BTIME != 0;
-    if known { st.stx_btime.tv_sec as i128 * 1_000_000_000 + st.stx_btime.tv_nsec as i128 } else { 0 }
+    if st.stx_mask & libc::STATX_BTIME != 0 { nanoseconds(st.stx_btime) } else { 0 }
+}
+
+/// When the content of a file was changed, in seconds since 1970.
+pub fn modified(st: &libc::statx) -> u32 {
+    st.stx_mtime.tv_sec.clamp(0, u32::MAX as i64) as u32
+}
+
+/// When a file last changed in any way. Unlike the date of its content nobody can set it.
+pub fn changed(st: &libc::statx) -> i128 {
+    nanoseconds(st.stx_ctime)
+}
+
+/// Device and inode number, and whether it is a folder.
+pub fn identity(st: &libc::statx) -> (u64, u64, bool) {
+    (device(st), st.stx_ino, st.stx_mode as u32 & libc::S_IFMT == libc::S_IFDIR)
 }
 
 /// Waits for a key, a signal or the end of the time. Fails once the terminal is closed.
@@ -87,6 +128,75 @@ pub fn wait_for_key(time: Duration) -> io::Result<()> {
     match ready && p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
         true => Err(io::ErrorKind::BrokenPipe.into()),
         false => Ok(()),
+    }
+}
+
+/// Says when something is mounted or unmounted.
+pub struct MountWatch(Option<std::fs::File>);
+
+impl MountWatch {
+    pub fn start() -> Self {
+        Self(std::fs::File::open("/proc/self/mountinfo").ok())
+    }
+
+    /// Did that happen since the last call?
+    pub fn changed(&self) -> bool {
+        let Some(file) = &self.0 else { return false };
+        let mut p = libc::pollfd { fd: file.as_raw_fd(), events: libc::POLLPRI, revents: 0 };
+        unsafe { libc::poll(&raw mut p, 1, 0) > 0 }
+    }
+}
+
+pub fn unlink(parent: RawFd, name: &CStr, flags: libc::c_int) -> io::Result<()> {
+    match unsafe { libc::unlinkat(parent, name.as_ptr(), flags) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Removes the last names of files and hears from the kernel whether the files went with them.
+pub struct LastNames(Option<std::fs::File>);
+
+impl LastNames {
+    pub fn start() -> Self {
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        Self((fd >= 0).then(|| unsafe { std::fs::File::from_raw_fd(fd) }))
+    }
+
+    /// `Some(false)` if the data is still there because somebody holds the file. That can also
+    /// be a handle or a container, which `in_use` does not see. `None` if nobody can say.
+    pub fn remove(&self, folder: RawFd, name: &CStr) -> io::Result<Option<bool>> {
+        let watch = self.0.as_ref().and_then(|events| {
+            let mut path = format!("/proc/self/fd/{folder}/").into_bytes();
+            path.extend_from_slice(name.to_bytes());
+            let path = CString::new(path).ok()?;
+            let id = unsafe { libc::inotify_add_watch(events.as_raw_fd(), path.as_ptr(), libc::IN_DELETE_SELF | libc::IN_DONT_FOLLOW) };
+            (id >= 0).then_some((events, id))
+        });
+        let removed = unlink(folder, name, 0);
+        let went = watch.map(|(events, id)| {
+            let went = removed.is_ok() && Self::heard(events, id);
+            if !went {
+                unsafe { libc::inotify_rm_watch(events.as_raw_fd(), id) };
+            }
+            went
+        });
+        removed.map(|()| went)
+    }
+
+    fn heard(events: &std::fs::File, id: libc::c_int) -> bool {
+        // The watch, what happened, and two more numbers. No name comes for a file.
+        let mut all = [[0_u32; 4]; 64];
+        loop {
+            let size = unsafe { libc::read(events.as_raw_fd(), (&raw mut all).cast(), size_of_val(&all)) };
+            if size <= 0 {
+                return false;
+            }
+            let new = &all[..size as usize / size_of_val(&all[0])];
+            if new.iter().any(|[of, what, ..]| *of as libc::c_int == id && what & libc::IN_DELETE_SELF != 0) {
+                return true;
+            }
+        }
     }
 }
 
@@ -259,6 +369,12 @@ impl Extent {
     pub fn inline(&self) -> bool {
         self.flags & Self::INLINE != 0
     }
+    /// Its place on the disk is known. New data has none until it is written.
+    pub fn placed(&self) -> bool {
+        const UNKNOWN: u32 = 2;
+        const DELALLOC: u32 = 4;
+        self.flags & (UNKNOWN | DELALLOC) == 0 && !self.inline()
+    }
     /// Also referenced from somewhere else.
     pub fn shared(&self) -> bool {
         self.flags & Self::SHARED != 0
@@ -296,12 +412,20 @@ impl Default for ExtentMap {
 }
 
 impl ExtentMap {
-    pub fn each(&mut self, file: &OwnedFd, mut f: impl FnMut(&Extent)) -> io::Result<()> {
+    /// Every piece of a file. With `written` the file is written to disk first: without it, data
+    /// that was overwritten a moment ago is still listed at its old place.
+    pub fn each(&mut self, file: &OwnedFd, written: bool, f: impl FnMut(&Extent)) -> io::Result<()> {
+        self.each_in(file, written, 0..u64::MAX, f)
+    }
+
+    /// The same for the pieces that reach into a part of the file.
+    pub fn each_in(&mut self, file: &OwnedFd, written: bool, part: Range<u64>, mut f: impl FnMut(&Extent)) -> io::Result<()> {
         const FS_IOC_FIEMAP: libc::c_ulong = 0xC020_660B;
-        let mut start = 0;
+        const FIEMAP_FLAG_SYNC: u32 = 1;
+        let mut start = part.start;
         loop {
             let m = &mut *self.0;
-            (m.start, m.length, m.flags) = (start, u64::MAX - start, 0);
+            (m.start, m.length, m.flags) = (start, part.end - start, if written && start == part.start { FIEMAP_FLAG_SYNC } else { 0 });
             (m.mapped, m.count) = (0, EXTENTS as u32);
             if unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_FIEMAP as _, &raw mut *m) } < 0 {
                 return Err(io::Error::last_os_error());
@@ -310,10 +434,68 @@ impl ExtentMap {
             got.iter().for_each(&mut f);
             let Some(last) = got.last() else { return Ok(()) };
             let next = last.logical.saturating_add(last.length);
-            if last.flags & Extent::LAST != 0 || next <= start {
+            if last.flags & Extent::LAST != 0 || next <= start || next >= part.end {
                 return Ok(());
             }
             start = next;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::File;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::PathBuf;
+
+    fn sample(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("trdu-{name}-{}", std::process::id()));
+        std::fs::write(&path, "x").unwrap();
+        path
+    }
+
+    #[test]
+    fn a_file_is_in_use_while_somebody_has_it_open() {
+        let path = sample("lease");
+        let ask = |path: &Path| in_use(&File::open(path).unwrap().into());
+        assert_eq!(ask(&path), Some(false));
+        let other = File::open(&path).unwrap();
+        assert_eq!(ask(&path), Some(true));
+        drop(other);
+        assert_eq!(ask(&path), Some(false));
+        std::fs::remove_file(path).unwrap();
+        // Of files of other users only root is told.
+        let theirs = Path::new("/usr/bin/env");
+        if std::os::unix::fs::MetadataExt::uid(&theirs.metadata().unwrap()) != unsafe { libc::geteuid() } {
+            assert_eq!(ask(theirs), None);
+        }
+    }
+
+    /// A user can have used up what the kernel allows. The file goes anyway.
+    #[test]
+    fn a_last_name_goes_without_being_watched() {
+        let path = std::env::temp_dir().join(format!("trdu-last-name-{}", std::process::id()));
+        let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+        for (names, said) in [(LastNames::start(), Some(true)), (LastNames(None), None)] {
+            std::fs::write(&path, "x").unwrap();
+            let folder = open_root(&CString::new(path.parent().unwrap().as_os_str().as_bytes()).unwrap()).unwrap();
+            assert_eq!(names.remove(folder.as_raw_fd(), &CString::new(path.file_name().unwrap().as_bytes()).unwrap()).unwrap(), said);
+            assert!(!path.exists(), "{name:?}");
+        }
+    }
+
+    /// Who opens the file just then has the kernel send a signal, which ends most programs.
+    #[test]
+    fn asking_who_has_a_file_open_survives_the_answer() {
+        let path = sample("signal");
+        let open = |path: &Path| File::options().write(true).custom_flags(libc::O_NONBLOCK).open(path);
+        std::thread::scope(|s| {
+            let asks = s.spawn(|| (0..20_000).for_each(|_| drop(File::open(&path).map(|f| in_use(&f.into())))));
+            while !asks.is_finished() {
+                drop(open(&path));
+            }
+        });
+        std::fs::remove_file(path).unwrap();
     }
 }

@@ -187,7 +187,8 @@ fn rounds(numbers: std::ops::Range<u64>) {
         }
         if changes == 0 {
             assert!(out.kept_count == 0 && out.missing.is_empty() && out.gone.len() == victims.len(), "round {round}: {out:?}");
-            tree.remove(&out.gone);
+            let seen = trdu::look::after_delete(&tree, &out.gone, 2);
+            tree.update(&out.gone, seen);
             let fresh = scan(&root, &options, &Default::default()).unwrap();
             assert_eq!((tree.total().items, tree.total().frees), (fresh.total().items, fresh.total().frees), "round {round}");
             untouched += 1;

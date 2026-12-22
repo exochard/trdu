@@ -11,6 +11,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use trdu::look;
 use trdu::scan::{Options, Progress, scan};
 use trdu::tree::{Item, Together, Totals, Tree, flag};
 use trdu::volume::Volume;
@@ -109,6 +110,18 @@ fn same_as_fresh(f: &Folder, t: &Tree) {
     assert_eq!(dirs(t), dirs(&fresh));
     let total = t.total();
     assert_eq!(t.on_filesystem(t.dirs[0].filesystem), (total.disk, total.at_most));
+}
+
+/// Items that are gone from the disk.
+fn forget(t: &mut Tree, gone: &[Item]) {
+    let seen = look::after_delete(t, gone, 4);
+    t.update(gone, seen);
+}
+
+fn rescan(f: &Folder, t: &mut Tree, dir: u32, path: &str) {
+    let new = scan(&f.0.join(path), &options(), &Progress::default()).unwrap();
+    let seen = look::after_rescan(t, dir, &new, 4, &Default::default());
+    t.replace(dir, new, seen);
 }
 
 #[test]
@@ -225,18 +238,18 @@ fn removing_and_rescanning_match_a_fresh_scan() {
     fs::remove_file(f.0.join("b/link")).unwrap();
     fs::remove_file(f.0.join("c/copy2")).unwrap();
     let gone = ["a/deep", "b/tiny", "b/link", "c/copy2"].map(|p| item(&t, p));
-    t.remove(&gone);
+    forget(&mut t, &gone);
     same_as_fresh(&f, &t);
     assert_eq!(t.frees(item(&t, "a/one")), (256 * KIB, 0), "its other name is gone");
 
     f.file("b/new/more", 100);
     fs::remove_file(f.0.join("b/three")).unwrap();
     let b_dir = t.entry(item(&t, "b")).dir;
-    t.replace(b_dir, scan(&f.0.join("b"), &options(), &Progress::default()).unwrap());
+    rescan(&f, &mut t, b_dir, "b");
     let c_dir = t.entry(item(&t, "c")).dir;
-    t.replace(c_dir, scan(&f.0.join("c"), &options(), &Progress::default()).unwrap());
+    rescan(&f, &mut t, c_dir, "c");
     same_as_fresh(&f, &t);
-    t.replace(0, f.scan());
+    rescan(&f, &mut t, 0, "");
     same_as_fresh(&f, &t);
 }
 
@@ -314,7 +327,7 @@ fn a_partly_compressed_file_is_removed_exactly() {
     let i = item(&t, "a");
     assert!((1..512 * KIB).contains(&t.at_most(i)), "{}", t.at_most(i));
     fs::remove_file(&a).unwrap();
-    t.remove(&[i]);
+    forget(&mut t, &[i]);
     same_as_fresh(&f, &t);
 }
 
@@ -371,7 +384,7 @@ fn a_file_that_uses_its_own_data_twice() {
     assert_eq!((disk(&t, "a"), t.total().disk), (512 * KIB, 512 * KIB + f.own(&[""])));
     let i = item(&t, "a");
     assert_eq!(t.together(&[i]).disk, 512 * KIB);
-    t.remove(&[i]);
+    forget(&mut t, &[i]);
     assert_eq!((t.total().disk, t.total().items), (f.own(&[""]), 0));
 }
 

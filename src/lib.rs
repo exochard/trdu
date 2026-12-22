@@ -3,6 +3,7 @@
 
 pub mod delete;
 pub mod filter;
+pub mod look;
 pub mod mounts;
 pub mod scan;
 pub mod sys;

@@ -10,6 +10,7 @@ use ratatui::backend::TestBackend;
 use ratatui::style::Color;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use trdu::delete::{Answer, Base, Outcome, Victim};
+use trdu::look::{self, Seen};
 use trdu::scan::{Options, Progress, scan};
 use trdu::ui::{Action, App};
 
@@ -44,12 +45,25 @@ impl Screen {
     /// The screen is drawn before every key, as in the program.
     fn key(&mut self, k: KeyCode) -> Action {
         self.show(self.size.0, self.size.1);
-        self.app.key(KeyEvent::from(k))
+        self.send(k)
+    }
+    /// What the program does with a key.
+    fn send(&mut self, k: KeyCode) -> Action {
+        match self.app.key(KeyEvent::from(k)) {
+            Action::Look(victims) => {
+                let items: Vec<_> = victims.iter().map(|v| v.item).collect();
+                let seen = look::before_delete(&self.app.tree, &items, 4, &Progress::default());
+                self.app.ask(victims, seen);
+                Action::None
+            }
+            other => other,
+        }
     }
     /// What the program does after `yes`.
     fn delete(&mut self, victims: &[Victim]) {
         let out = Base::new(&self.app.tree).remove(&self.app.tree, victims, &Default::default(), &mut |_, _| Answer::Skip);
-        self.app.deleted(victims, out, 0);
+        let seen = look::after_delete(&self.app.tree, &out.gone, 4);
+        self.app.deleted(victims, out, seen, 0);
     }
     fn show(&mut self, width: u16, height: u16) -> String {
         self.size = (width, height);
@@ -171,7 +185,7 @@ fn deleting_asks_first_and_takes_only_what_is_marked() {
         s.delete(&victims);
         assert!(!s.root.join("big/a.log").exists() && s.root.join("big/b.txt").exists());
     } else {
-        s.app.deleted(&victims, Outcome { gone: victims.iter().map(|v| v.item).collect(), ..Outcome::default() }, 0);
+        s.app.deleted(&victims, Outcome { gone: victims.iter().map(|v| v.item).collect(), frees: 400 << 10, ..Outcome::default() }, Seen::default(), 0);
     }
     assert!(s.names().is_empty() && s.show(100, 24).contains("Deleted 2 items, 400.0 KiB freed"));
     s.press("\x1b");
@@ -255,7 +269,7 @@ fn a_question_that_does_not_fit_cannot_be_answered() {
     let (mut answered, mut refused) = (0, 0);
     for (width, height) in (1..=90).step_by(7).flat_map(|w| (1..=30).map(move |h| (w, h))) {
         s.show(width, height);
-        s.app.key(KeyEvent::from(KeyCode::Char('d')));
+        s.send(KeyCode::Char('d'));
         let complete = ["Delete big/?", " 600.0 KiB", "Frees", "  no  ", "  yes  "].iter().all(|w| s.show(width, height).contains(w));
         s.app.key(KeyEvent::from(KeyCode::Char('y')));
         s.show(width, height);
@@ -314,7 +328,8 @@ fn the_last_copy_is_not_said_to_stay() {
             assert!(r.join("x").exists() && victims[0].path == Path::new("x"));
             let dir = s.app.tree.entry(s.app.tree.find("other").unwrap()).dir;
             let new = scan(&r.join("other"), &Options::default(), &Progress::default()).unwrap();
-            s.app.rescanned(dir, new);
+            let seen = look::after_rescan(&s.app.tree, dir, &new, 4, &Default::default());
+            s.app.rescanned(dir, new, seen);
             assert_eq!(s.app.tree.frees(s.app.tree.find("x").unwrap()), (900 << 10, 0));
             s.press("\x1b");
         }
@@ -344,7 +359,7 @@ fn the_last_copy_is_not_said_to_stay() {
     fs::remove_file(r.join("other/copy")).unwrap();
     s.press("d");
     let text = s.show(100, 24);
-    assert!(text.contains("Cannot delete") && text.contains("other/copy") && text.contains("changed since the scan"), "{text}");
+    assert!(text.contains("Frees  900.0 KiB") && !text.contains("Stays"), "{text}");
 }
 
 /// Not chosen by a key that came while the window was too small for the question.
@@ -363,11 +378,11 @@ fn already_gone_is_said_only_of_what_is_gone() {
     let Action::Delete(victims) = s.press("dl\n") else { panic!("nothing to delete") };
     let inside = s.app.tree.find("big/a.log").unwrap();
     let mut out = Outcome { missing: vec![inside], ..Outcome::default() };
-    s.app.deleted(&victims, std::mem::take(&mut out), 0);
+    s.app.deleted(&victims, std::mem::take(&mut out), Seen::default(), 0);
     assert!(s.show(100, 24).contains("Nothing deleted"));
     let Action::Delete(victims) = s.press("dl\n") else { panic!("nothing to delete") };
     let out = Outcome { missing: vec![victims[0].item], ..Outcome::default() };
-    s.app.deleted(&victims, out, 0);
+    s.app.deleted(&victims, out, Seen::default(), 0);
     assert!(s.show(100, 24).contains("Already gone"));
 }
 

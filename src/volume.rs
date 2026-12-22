@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::mounts::Mounts;
@@ -44,6 +45,25 @@ fn metadata(path: &CStr) -> io::Result<u64> {
     Ok(tables / data + reserve)
 }
 
+/// Programs that have one of these files open, by device and inode number. Only those of the
+/// same user are seen without root.
+pub(crate) fn programs_with(files: &HashSet<(u64, u64)>) -> Vec<String> {
+    let mut found = Vec::new();
+    for p in std::fs::read_dir("/proc").into_iter().flatten().flatten().filter(|p| p.file_name().as_bytes()[0].is_ascii_digit()) {
+        let open = std::fs::read_dir(p.path().join("fd")).into_iter().flatten().flatten();
+        if open.filter_map(|f| std::fs::metadata(f.path()).ok()).any(|m| files.contains(&(m.dev(), m.ino()))) {
+            found.push(program(&p.path()));
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+fn program(process: &Path) -> String {
+    String::from_utf8_lossy(&std::fs::read(process.join("comm")).unwrap_or_default()).trim_end().to_owned()
+}
+
 struct Held {
     filesystem: u32,
     mounts: Mounts,
@@ -76,8 +96,7 @@ impl Held {
         let Ok(st) = sys::statx(sys::CWD, &name, 0) else { return };
         let here = self.mounts.index(st.stx_mnt_id).is_some_and(|m| self.mounts.filesystem(m) == self.filesystem);
         if here && st.stx_nlink == 0 && self.seen.insert((st.stx_dev_major, st.stx_dev_minor, st.stx_ino)) {
-            let program = std::fs::read(process.join("comm")).unwrap_or_default();
-            *self.sums.entry(String::from_utf8_lossy(&program).trim_end().to_owned()).or_default() += st.stx_blocks * 512;
+            *self.sums.entry(program(process)).or_default() += st.stx_blocks * 512;
         }
     }
 }

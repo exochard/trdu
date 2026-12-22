@@ -14,8 +14,9 @@ use std::sync::atomic::Ordering;
 
 use common::place_to_delete;
 use trdu::delete::{Answer, Base, Outcome, Progress, Victim};
+use trdu::look;
 use trdu::scan::{Options, scan, scan_at};
-use trdu::tree::{Tree, flag};
+use trdu::tree::Tree;
 
 /// A scan, and deletes from it.
 struct Scanned {
@@ -47,7 +48,8 @@ impl Scanned {
         let dir = self.tree.entry(self.tree.find(path).unwrap()).dir;
         let (dir, at) = Base::new(&self.tree).way(&self.tree, dir).unwrap();
         let new = scan_at(at, self.tree.full_path(dir), &self.root, &Options::default(), &Default::default()).unwrap();
-        self.tree.replace(dir, new);
+        let seen = look::after_rescan(&self.tree, dir, &new, 4, &Default::default());
+        self.tree.replace(dir, new, seen);
         self.tree.dir_path(dir)
     }
     /// How often a name is listed.
@@ -57,6 +59,12 @@ impl Scanned {
     }
     fn went(&self, out: &Outcome, path: &str) -> bool {
         out.gone.contains(&self.tree.find(path).unwrap())
+    }
+    /// Takes what went out of the tree.
+    fn update(&mut self, out: &Outcome) {
+        let gone = [&out.gone[..], &out.missing].concat();
+        let seen = look::after_delete(&self.tree, &gone, 4);
+        self.tree.update(&gone, seen);
     }
     fn end(self) {
         fs::remove_dir_all(self.root).unwrap();
@@ -394,6 +402,84 @@ fn mounts_are_never_entered() {
     s.end();
 }
 
+/// While the first problem waits for an answer, a folder that is to go gets a second place.
+#[test]
+fn a_mount_made_during_the_delete_is_noticed() {
+    let Some(r) = place_to_delete("mounts-late") else { return };
+    for f in ["a/shut/x", "a/disk/media/film", "a/disk/other"] {
+        write(&r.join(f));
+    }
+    fs::create_dir(r.join("media")).unwrap();
+    fs::set_permissions(r.join("a/shut"), fs::Permissions::from_mode(0o500)).unwrap();
+    let s = Scanned::new(&r);
+    let mut mounted = None;
+    let out = Base::new(&s.tree).remove(&s.tree, &[s.ask("a").unwrap()], &Progress::default(), &mut |_, _| {
+        mounted.get_or_insert_with(|| mount(Some(&r.join("a/disk/media")), &r.join("media")));
+        Answer::Skip
+    });
+    fs::set_permissions(r.join("a/shut"), fs::Permissions::from_mode(0o700)).unwrap();
+    if mounted == Some(true) {
+        let elsewhere = format!("mounted on {}", r.join("media").display());
+        assert_eq!(kept(&out), [("a/shut/x", "Permission denied"), ("a/disk/media", elsewhere.as_str())]);
+        assert!(r.join("media/film").exists() && !r.join("a/disk/other").exists());
+        unmount(&r.join("media"));
+    }
+    s.end();
+}
+
+/// The same with a folder that is already being emptied: the one chosen, or one inside. What is
+/// left in it stays, and the rest goes.
+#[test]
+fn a_folder_mounted_elsewhere_is_emptied_no_further() {
+    let Some(r) = place_to_delete("mounts-inside") else { return };
+    for (n, which) in ["a", "a/b"].into_iter().enumerate() {
+        let r = r.join(n.to_string());
+        for f in ["a/first", "a/b/shut/x", "a/b/c/film", "a/b/film", "a/last"] {
+            write(&r.join(f));
+        }
+        fs::create_dir(r.join("media")).unwrap();
+        fs::set_permissions(r.join("a/b/shut"), fs::Permissions::from_mode(0o500)).unwrap();
+        let s = Scanned::new(&r);
+        let mut mounted = None;
+        let out = Base::new(&s.tree).remove(&s.tree, &[s.ask("a").unwrap()], &Progress::default(), &mut |_, _| {
+            mounted.get_or_insert_with(|| mount(Some(&r.join(which)), &r.join("media")));
+            Answer::Skip
+        });
+        fs::set_permissions(r.join("a/b/shut"), fs::Permissions::from_mode(0o700)).unwrap();
+        if mounted == Some(true) {
+            unmount(&r.join("media"));
+            let elsewhere = format!("mounted on {}", r.join("media").display());
+            assert_eq!(kept(&out), [("a/b/shut/x", "Permission denied"), (which, elsewhere.as_str())]);
+            assert!(r.join("a/b/film").exists() && r.join("a/b/c/film").exists() && !r.join("a/first").exists());
+            assert_eq!(r.join("a/last").exists(), which == "a");
+        }
+        s.end();
+    }
+    fs::remove_dir_all(r).unwrap();
+}
+
+/// Another program moves a folder away while it is being emptied and makes a new one.
+#[test]
+fn a_new_folder_with_the_old_name_stays() {
+    let Some(r) = place_to_delete("new-folder") else { return };
+    for n in 0..3000 {
+        write(&r.join(format!("a/{n}")));
+    }
+    let s = Scanned::new(&r);
+    let victims = [s.ask("a").unwrap()];
+    let out = std::thread::scope(|t| {
+        t.spawn(|| {
+            while r.join("a/0").exists() {}
+            fs::rename(r.join("a"), r.join("moved")).unwrap();
+            fs::create_dir(r.join("a")).unwrap();
+        });
+        Base::new(&s.tree).remove(&s.tree, &victims, &Progress::default(), &mut |_, _| Answer::Skip)
+    });
+    assert_eq!(kept(&out), [("a", "changed since the scan")]);
+    assert!(r.join("a").exists() && fs::read_dir(r.join("moved")).unwrap().count() == 0);
+    s.end();
+}
+
 /// Two paths to one file through a bind mount: a rescan of one side must not turn the file
 /// into two, or deleting the "copy" loses the only one.
 #[test]
@@ -462,8 +548,8 @@ fn a_folder_that_holds_one_mounted_elsewhere_frees_less() {
     let (promised, row) = (s.tree.together(&[a]), s.tree.frees(a));
     assert_eq!((promised.frees, promised.maybe), row);
     let out = s.delete("a");
-    let freed = s.tree.together(&out.gone);
-    s.tree.remove(&out.gone);
+    s.update(&out);
+    let freed = &out;
     assert!(freed.frees >= 1 << 20 && promised.frees < 2 << 20 && promised.frees - freed.frees < 64 << 10, "{promised:?} {freed:?}");
     unmount(&r.join("media"));
     s.end();
@@ -477,10 +563,10 @@ fn what_moved_out_or_got_a_new_name_is_not_counted_as_freed() {
     }
     let s = Scanned::new(&r);
     fs::rename(r.join("project/raw/video"), r.join("saved")).unwrap();
-    fs::hard_link(r.join("a/big"), r.join("b/big2")).unwrap();
     let out = s.delete("project");
     assert!(s.went(&out, "project") && out.missing == [s.tree.find("project/raw/video").unwrap()]);
-    assert_eq!(s.ask("a/big").unwrap_err().to_string(), "changed since the scan");
+    let out = s.delete_after(&["a/big"], || fs::hard_link(r.join("a/big"), r.join("b/big2")).unwrap());
+    assert_eq!(kept(&out), [("a/big", "changed since the scan")]);
     assert!(r.join("saved").exists() && r.join("a/big").exists());
     s.end();
 }
@@ -518,17 +604,17 @@ fn a_name_that_moved_away_still_holds_the_file() {
     let mut s = Scanned::new(&r.join("scan"));
     let out = s.delete_after(&["a", "b"], || fs::rename(r.join("scan/b/y"), r.join("kept")).unwrap());
     assert!(s.went(&out, "a") && s.went(&out, "b") && r.join("kept").exists());
-    s.tree.lose(&out.missing);
-    assert!(s.tree.together(&out.gone).frees < 1 << 20);
+    assert!(out.frees < 1 << 20 && out.maybe == 0);
+    s.update(&out);
     fs::remove_dir_all(r).unwrap();
 }
 
-/// Files made while the scan runs keep the check of when they were made.
+/// Files made while the scan runs, or just before it, can be deleted like any other.
 #[test]
-fn files_made_during_a_scan_are_not_from_the_future() {
+fn files_made_during_a_scan_can_go() {
     let Some(r) = place_to_delete("during") else { return };
     let stop = std::sync::atomic::AtomicBool::new(false);
-    let mut seen = 0;
+    let (mut rounds, mut seen, mut refused) = (0, 0, Vec::new());
     std::thread::scope(|t| {
         t.spawn(|| {
             for n in 0.. {
@@ -538,16 +624,20 @@ fn files_made_during_a_scan_are_not_from_the_future() {
                 write(&r.join(format!("{}/{n}", n % 7)));
             }
         });
-        for _ in 0..40 {
+        // On a busy disk the files come slowly.
+        while (rounds < 10 || seen < 100) && refused.is_empty() {
             let s = Scanned::new(&r);
-            for (_, e) in (0..s.tree.dirs.len() as u32).flat_map(|d| s.tree.children(d)) {
-                assert!(!e.has(flag::AHEAD));
+            let base = Base::new(&s.tree);
+            for (item, _) in (0..s.tree.dirs.len() as u32).flat_map(|d| s.tree.children(d)) {
+                let path = s.tree.path(item);
+                refused.extend(base.identify(&s.tree, item, &path).is_err().then_some(path));
                 seen += 1;
             }
+            rounds += 1;
         }
         stop.store(true, Ordering::Relaxed);
     });
-    assert!(seen > 100, "{seen}");
+    assert!(refused.is_empty(), "{refused:?}");
     fs::remove_dir_all(r).unwrap();
 }
 
@@ -645,7 +735,7 @@ fn a_file_cut_short_after_the_scan_gave_less() {
     let s = Scanned::new(&r);
     let out = s.delete_after(&["log"], || fs::write(r.join("log"), b"").unwrap());
     assert!(s.went(&out, "log"));
-    assert_eq!(out.shrunk, 3 << 20);
+    assert_eq!((out.frees, out.maybe), (0, 0));
     s.end();
 }
 

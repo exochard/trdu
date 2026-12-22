@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-use crate::mounts::{Knows, Mounts, mounted_elsewhere};
+use crate::look::{Placed, Sizes, locate};
+use crate::mounts::{Mounts, mounted_elsewhere};
 use crate::sys::{self, Dents, ExtentMap};
-use crate::tree::{Dir, Entry, INLINE_BLOCK, Item, Link, NOT_A_DIR, ROOT, Segment, SharedRange, Totals, Tree, distinct, flag};
+use crate::tree::{Dir, Entry, Item, Link, NOT_A_DIR, ROOT, STEP, Segment, SharedRange, Totals, Tree, flag};
 
 pub struct Options {
     pub threads: usize,
@@ -110,7 +111,7 @@ pub fn scan_at(at: OwnedFd, path: PathBuf, whole: &Path, opt: &Options, progress
 
     let mut dirs = vec![Dir::default(); queue.next_dir.into_inner() as usize];
     let (mut segments, mut links, mut shared) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut mixed, mut private) = (HashMap::new(), HashMap::new());
+    let (mut mixed, mut private, mut young) = (HashMap::new(), HashMap::new(), HashMap::new());
     let mut used = vec![false; mounts.list.len()];
     for (segment, w) in done.into_iter().enumerate() {
         for (id, d) in w.dirs {
@@ -121,10 +122,11 @@ pub fn scan_at(at: OwnedFd, path: PathBuf, whole: &Path, opt: &Options, progress
         shared.extend(w.shared);
         mixed.extend(w.mixed);
         private.extend(w.private);
+        young.extend(w.young);
         used.iter_mut().zip(w.used).for_each(|(a, b)| *a |= b);
     }
     let mounts = mounts.list.into_iter().zip(used).filter_map(|(m, used)| used.then_some(m)).collect();
-    let mut tree = Tree { root: path, segments, dirs, links, shared, mixed, private, solo: HashMap::new(), mounts };
+    let mut tree = Tree { root: path, segments, dirs, links, shared, mixed, private, solo: HashMap::new(), young, mounts };
     tree.settle();
     tree.set_apart(&mounted_elsewhere(&tree.dirs.iter().map(|d| d.filesystem).collect()));
     Ok(tree)
@@ -138,6 +140,7 @@ struct Harvest {
     shared: Vec<SharedRange>,
     mixed: Vec<(Item, u64)>,
     private: Vec<(Item, u64)>,
+    young: Vec<(Item, i128)>,
     used: Vec<bool>,
 }
 
@@ -173,6 +176,7 @@ impl<'a> Worker<'a> {
                 shared: Vec::new(),
                 mixed: Vec::new(),
                 private: Vec::new(),
+                young: Vec::new(),
                 used: vec![false; mounts.list.len()],
             },
         }
@@ -248,14 +252,14 @@ impl<'a> Worker<'a> {
                     let here = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()));
                     *self.progress.at.lock().unwrap() = here.unwrap_or_default();
                 }
-                self.queue_found(fd, work.id, found);
+                self.queue_found(fd, work.id, dir.first, found);
             }
         }
         dir.len = self.out.segment.entries.len() as u32 - dir.first;
         self.out.dirs.push((work.id, dir));
     }
 
-    fn queue_found(&mut self, fd: OwnedFd, parent: u32, found: Vec<Found>) {
+    fn queue_found(&mut self, fd: OwnedFd, parent: u32, first: u32, found: Vec<Found>) {
         if found.is_empty() {
             return;
         }
@@ -264,7 +268,7 @@ impl<'a> Worker<'a> {
         let fd = Arc::new(fd);
         for (id, (entry, name, mount, dir)) in (ids..).zip(found) {
             self.out.segment.entries[entry].dir = id;
-            self.local.push(Work { id, mount, at: fd.clone(), name, dir: Dir { parent, ..dir } });
+            self.local.push(Work { id, mount, at: fd.clone(), name, dir: Dir { parent, at: entry as u32 - first, ..dir } });
         }
     }
 
@@ -283,18 +287,20 @@ impl<'a> Worker<'a> {
                 e.apparent = st.stx_size;
                 e.disk = st.stx_blocks * 512;
                 e.ino = st.stx_ino;
-                if sys::born(&st) > dir.since && sys::born(&st) > sys::now() {
-                    e.flags |= flag::AHEAD;
+                let item = Item { dir: work.id, at: self.out.segment.entries.len() as u32 - dir.first };
+                // One made a moment ago can be told from one made in the next moment only by its
+                // own time. This also holds if the clock was wrong when it was made.
+                if sys::born(&st) >= dir.since - STEP {
+                    self.out.young.push((item, sys::born(&st)));
                 }
-                e.mtime = st.stx_mtime.tv_sec.clamp(0, u32::MAX as i64) as u32;
+                e.mtime = sys::modified(&st);
                 match st.stx_mode as u32 & libc::S_IFMT {
                     libc::S_IFDIR => self.subdir(&mut e, name, &st, work, found),
-                    kind => {
-                        let item = Item { dir: work.id, at: self.out.segment.entries.len() as u32 - dir.first };
+                    _ => {
                         let same = st.stx_mnt_id == self.mounts.list[work.mount as usize].id;
                         // A single file can be a mount point too.
                         match if same { Some(work.mount) } else { self.entered(&st) } {
-                            Some(mount) => self.file(&mut e, fd.as_raw_fd(), name, &st, kind, mount, item, &mut dir.own),
+                            Some(mount) => self.file(&mut e, fd.as_raw_fd(), name, &st, mount, item, &mut dir.own),
                             None => (e.flags, e.disk, e.apparent) = (e.flags | flag::SKIPPED, 0, 0),
                         }
                     }
@@ -333,114 +339,33 @@ impl<'a> Worker<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn file(&mut self, e: &mut Entry, dir: RawFd, name: &CStr, st: &libc::statx, kind: u32, mount: u32, item: Item, own: &mut Totals) {
-        let blocks = e.disk;
-        let mut part = Totals { disk: blocks, du: blocks, apparent: e.apparent, ..Totals::default() };
-        let m = &self.mounts.list[mount as usize];
-        let (knows, inline_up_to) = (m.knows(), m.inline_up_to);
-        if kind != libc::S_IFREG {
-            e.flags |= flag::SPECIAL;
-        } else if blocks > 0 && knows == Knows::Places {
-            let located = if st.stx_size <= inline_up_to {
-                Ok(Placed { inline: true, ..Placed::default() })
-            } else if self.extents {
-                self.locate(dir, name, mount, item)
-            } else {
-                Err(io::ErrorKind::Unsupported.into())
-            };
-            match located {
-                Ok(p) => {
-                    if p.shared > 0 {
-                        e.flags |= flag::SHARED;
-                        part.disk = blocks.saturating_sub(p.shared);
-                        if part.disk > 0 {
-                            self.out.private.push((item, part.disk));
-                        }
-                    } else if p.inline && blocks == INLINE_BLOCK {
-                        e.flags |= flag::INLINE;
-                        part.disk = blocks.min(st.stx_size);
-                    }
-                    e.disk = part.disk + p.distinct;
-                    part.at_most = p.compressed.min(part.disk);
-                    if p.compressed > 0 || p.shared_compressed {
-                        e.flags |= flag::AT_MOST;
-                        if part.at_most < e.disk {
-                            self.out.mixed.push((item, part.at_most));
-                        }
-                    }
-                }
-                Err(_) => {
-                    e.flags |= flag::AT_MOST | flag::UNCHECKED;
-                    part.at_most = blocks;
-                }
-            }
-        } else if blocks > 0 && knows == Knows::Limits {
-            e.flags |= flag::AT_MOST | flag::UNCHECKED;
-            part.at_most = blocks;
-        } else if knows == Knows::Sizes {
-            e.flags |= flag::UNCHECKED;
+    fn file(&mut self, e: &mut Entry, dir: RawFd, name: &CStr, st: &libc::statx, mount: u32, item: Item, own: &mut Totals) {
+        let place = || match self.extents {
+            // Not asked, which saves much time. It could be compressed.
+            true if st.stx_size <= self.mounts.list[mount as usize].inline_up_to => Ok(Placed::inline()),
+            true => locate(&mut self.map, &sys::open_file(dir, name)?, false, self.mounts.filesystem(mount), item, st.stx_size, &mut self.out.shared),
+            false => Err(io::ErrorKind::Unsupported.into()),
+        };
+        let sizes = Sizes::of(st, &self.mounts.list[mount as usize], place);
+        (e.flags, e.disk) = (e.flags | sizes.flags, sizes.disk);
+        if e.has(flag::SHARED) && sizes.own.disk > 0 {
+            self.out.private.push((item, sizes.own.disk));
         }
-        let unchecked = e.has(flag::UNCHECKED);
+        if e.has(flag::AT_MOST) && sizes.own.at_most < sizes.disk {
+            self.out.mixed.push((item, sizes.own.at_most));
+        }
         if st.stx_nlink > 1 {
             e.flags |= flag::HARD_LINK;
-            let (dev, ino, names) = (sys::device(st), st.stx_ino, st.stx_nlink);
-            let Totals { disk, apparent, du, at_most, .. } = part;
-            self.out.links.push(Link { dev, ino, names, item, disk, apparent, du, at_most, unchecked });
+            self.out.links.push(Link::new((sys::device(st), st.stx_ino), st.stx_nlink, item, &sizes));
         } else {
-            own.disk += part.disk;
-            own.du += part.du;
-            let doubt = if unchecked { part.disk } else { part.at_most };
-            own.maybe += doubt;
-            own.frees += part.disk - doubt;
-            // Sparse files can claim up to 8 EiB each.
-            own.apparent = own.apparent.wrapping_add(part.apparent);
-            own.at_most += part.at_most;
+            own.add(&sizes.own);
         }
     }
-
-    /// Asks the filesystem where a file's data is and records the shared parts.
-    fn locate(&mut self, dir: RawFd, name: &CStr, mount: u32, item: Item) -> io::Result<Placed> {
-        let file = sys::open_file(dir, name)?;
-        let fs = self.mounts.filesystem(mount);
-        let mut p = Placed::default();
-        let before = self.out.shared.len();
-        let shared = &mut self.out.shared;
-        let read = self.map.each(&file, |x| {
-            p.inline |= x.inline();
-            if x.inline() {
-                return;
-            }
-            if x.shared() {
-                p.shared += x.length;
-                p.shared_compressed |= x.encoded();
-                shared.push(SharedRange { fs, compressed: x.encoded(), start: x.physical, end: x.physical + x.length, item });
-            } else if x.encoded() {
-                p.compressed += x.length;
-            }
-        });
-        if read.is_err() {
-            self.out.shared.truncate(before);
-        }
-        p.distinct = distinct(&mut self.out.shared[before..]);
-        read.map(|()| p)
-    }
-}
-
-#[derive(Default)]
-struct Placed {
-    /// Every use of shared data, as `st_blocks` counts it.
-    shared: u64,
-    /// The same with each piece once: a file can use its own data twice.
-    distinct: u64,
-    shared_compressed: bool,
-    /// Compressed data nobody else uses.
-    compressed: u64,
-    inline: bool,
 }
 
 /// What a folder occupies by itself.
 fn folder(st: &libc::statx) -> Dir {
     let disk = st.stx_blocks * 512;
     let own = Totals { disk, frees: disk, du: disk, apparent: st.stx_size, ..Totals::default() };
-    Dir { dev: sys::device(st), ino: st.stx_ino, since: sys::now(), own, ..Dir::default() }
+    Dir { dev: sys::device(st), ino: st.stx_ino, since: sys::now(), own, itself: (disk, st.stx_size), ..Dir::default() }
 }
