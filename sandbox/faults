@@ -95,6 +95,9 @@ env = dict(os.environ, TRDU_TEST_ALL="1")
 command = ["cargo", "test", "--lib"] + [a for t in TESTS for a in ("--test", t)]
 
 
+EARLY = "a test program ended early"
+
+
 def copy(n):
     """A place to build and test in, next to others that do the same."""
     to = COPY / str(n)
@@ -107,15 +110,16 @@ def copy(n):
     return to
 
 
-def failing(name, at):
+def failing(name, at, only=()):
     # Stops at the first program with a failure, which is all that has to be known.
-    ran = subprocess.run(command, cwd=at, env=dict(env, CARGO_TARGET_DIR=str(at / "target")), capture_output=True, text=True)
+    chosen = ["--", "--exact", *only] if only and only != [EARLY] else []
+    ran = subprocess.run(command + chosen, cwd=at, env=dict(env, CARGO_TARGET_DIR=str(at / "target")), capture_output=True, text=True)
     output = ran.stdout + ran.stderr
     if re.search(r"^error(\[|: could not compile)", output, re.M):
         raise RuntimeError(f"does not build: {name}\n{output[-2000:]}")
     failed = sorted(set(re.findall(r"^test (\S+) \.\.\. FAILED", output, re.M)))
     # A signal can end a test program before it says anything.
-    return failed or ["a test program ended early"] * (ran.returncode != 0)
+    return failed or [EARLY] * (ran.returncode != 0)
 
 
 def without_check(fault):
@@ -125,7 +129,9 @@ def without_check(fault):
         path = at / file
         text = path.read_text()
         path.write_text(text.replace(check, without))
-        failed = failing(name, at)
+        # A test that failed by chance passes the second time, and then the others are asked.
+        while (failed := failing(name, at)) and not failing(name, at, failed):
+            print("by chance", f"{name}: {', '.join(failed)}", flush=True)
         path.write_text(text)
     finally:
         places.put(at)
