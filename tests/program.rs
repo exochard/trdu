@@ -210,8 +210,10 @@ fn read_only_deletes_nothing() {
             t.press("d");
             t.wait_for("Read-only");
             t.press("y\rl\r");
-            t.press("q");
+            // Not even which view was used last.
+            t.press("vq");
             assert!(t.ends() && r.join("scan/first/1").exists());
+            assert!(!r.join("state").exists());
         }
     });
 }
@@ -461,6 +463,16 @@ fn the_view_used_last_comes_back() {
     assert!(start(&[], "?v"), "an option is for one run");
     assert_eq!(kept().as_deref(), Some("simple\n"));
     assert!(!start(&[], ""));
+    // Only a file of its own is read and written, not what somebody put in its place.
+    let (view, keep) = (r.join("state/trdu/view"), r.join("outside/keep"));
+    fs::remove_file(&view).unwrap();
+    std::os::unix::fs::symlink(&keep, &view).unwrap();
+    assert!(!start(&[], "v"));
+    assert_eq!(fs::read(&keep).unwrap(), vec![7; 1024]);
+    fs::remove_file(&view).unwrap();
+    let pipe = std::ffi::CString::new(view.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    assert!(!start(&[], "v"), "and trdu does not wait for one");
     // No place to keep it: that is no error.
     fs::remove_dir_all(r.join("state")).unwrap();
     fs::write(r.join("state"), "").unwrap();

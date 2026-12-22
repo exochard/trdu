@@ -1,6 +1,8 @@
 //! The event loop, and the work done while the screen stays alive.
 
-use std::io;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
@@ -79,17 +81,31 @@ fn view_file() -> Option<PathBuf> {
 
 /// Without a place for it the next start is simple again, which is no reason to complain.
 fn remember(simple: bool) {
-    if let Some(file) = view_file() {
-        let _ = std::fs::create_dir_all(file.parent().unwrap_or(&file));
-        let _ = std::fs::write(file, if simple { "simple\n" } else { "advanced\n" });
-    }
+    let write = |file: PathBuf| {
+        std::fs::create_dir_all(file.parent().unwrap_or(&file))?;
+        let mut file = plain_file(&file, OpenOptions::new().write(true).create(true))?;
+        file.set_len(0)?;
+        file.write_all(if simple { b"simple\n" } else { b"advanced\n" })
+    };
+    let _ = view_file().map(write);
+}
+
+fn last_view() -> Option<String> {
+    let mut view = String::new();
+    plain_file(&view_file()?, OpenOptions::new().read(true)).ok()?.take(16).read_to_string(&mut view).ok()?;
+    Some(view)
+}
+
+/// Fails for anything but a regular file: a link would lead to another one, a pipe never answers.
+fn plain_file(path: &Path, how: &mut OpenOptions) -> io::Result<File> {
+    let file = how.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+    if file.metadata()?.is_file() { Ok(file) } else { Err(io::ErrorKind::Unsupported.into()) }
 }
 
 fn browse(terminal: &mut DefaultTerminal, path: &Path, opt: &Options, read_only: u8, simple: Option<bool>) -> io::Result<()> {
     let mut app = App::new(work_shown(terminal, None, path, |p| scan(path, opt, p))?, read_only > 0);
     app.shell = read_only < 2;
-    let last = || view_file().and_then(|file| std::fs::read_to_string(file).ok());
-    app.show_simple(simple.unwrap_or_else(|| last().is_none_or(|view| view.trim() != "advanced")));
+    app.show_simple(simple.unwrap_or_else(|| last_view().is_none_or(|view| view.trim() != "advanced")));
     let mut asked = false;
     loop {
         terminal.draw(|f| app.draw(f))?;
@@ -112,7 +128,7 @@ fn browse(terminal: &mut DefaultTerminal, path: &Path, opt: &Options, read_only:
             Event::Key(k) if k.kind != KeyEventKind::Release => {
                 let before = app.simple;
                 let action = app.key(k);
-                if app.simple != before {
+                if app.simple != before && read_only == 0 {
                     remember(app.simple);
                 }
                 action
