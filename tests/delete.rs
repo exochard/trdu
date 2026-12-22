@@ -11,9 +11,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
-use common::{place_to_delete, subvolume};
+use common::{mount, place_to_delete, subvolume, unmount};
 use trdu::delete::{Answer, Base, Outcome, Progress, Victim};
 use trdu::look;
 use trdu::scan::{Options, scan, scan_at};
@@ -80,32 +79,6 @@ fn write(path: &Path) {
 
 fn kept(out: &Outcome) -> Vec<(&str, &str)> {
     out.kept.iter().map(|(p, why)| (p.to_str().unwrap(), why.as_str())).collect()
-}
-
-fn mount(from: Option<&Path>, to: &Path) -> bool {
-    let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).unwrap();
-    let to = c(to);
-    let done = unsafe {
-        match from.map(c) {
-            Some(from) => libc::mount(from.as_ptr(), to.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()),
-            None => libc::mount(c"none".as_ptr(), to.as_ptr(), c"tmpfs".as_ptr(), 0, std::ptr::null()),
-        }
-    } == 0;
-    assert!(done || std::env::var_os("TRDU_TEST_ALL").is_none(), "cannot mount: {}", io::Error::last_os_error());
-    done
-}
-
-fn unmount(at: &Path) {
-    let path = CString::new(at.as_os_str().as_bytes()).unwrap();
-    // Busy for the moment in which another test looks at all mounts.
-    let done = (0..100).any(|_| {
-        let done = unsafe { libc::umount2(path.as_ptr(), 0) } == 0;
-        if !done {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        done
-    });
-    assert!(done, "cannot unmount {}: {}", at.display(), io::Error::last_os_error());
 }
 
 #[test]

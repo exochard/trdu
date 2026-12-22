@@ -1,9 +1,12 @@
 //! Where tests put their files.
 
+use std::ffi::CString;
 use std::fs::{self, File};
+use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// True where nothing but `/sandbox` can be written, see `sandbox/enter`.
 pub fn sandboxed() -> bool {
@@ -56,4 +59,33 @@ pub fn reflink(from: &Path, to: &Path) -> bool {
     let done = unsafe { libc::ioctl(to.as_raw_fd(), libc::FICLONE as _, from.as_raw_fd()) } == 0;
     to.sync_all().unwrap();
     done
+}
+
+/// Mounts a folder at another place, or a new memory filesystem of 64 MiB.
+#[allow(dead_code)]
+pub fn mount(from: Option<&Path>, to: &Path) -> bool {
+    let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).unwrap();
+    let to = c(to);
+    let done = unsafe {
+        match from.map(c) {
+            Some(from) => libc::mount(from.as_ptr(), to.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()),
+            None => libc::mount(c"none".as_ptr(), to.as_ptr(), c"tmpfs".as_ptr(), 0, c"size=64m".as_ptr().cast()),
+        }
+    } == 0;
+    assert!(done || std::env::var_os("TRDU_TEST_ALL").is_none(), "cannot mount: {}", io::Error::last_os_error());
+    done
+}
+
+#[allow(dead_code)]
+pub fn unmount(at: &Path) {
+    let path = CString::new(at.as_os_str().as_bytes()).unwrap();
+    // Busy for the moment in which another test looks at all mounts.
+    let done = (0..100).any(|_| {
+        let done = unsafe { libc::umount2(path.as_ptr(), 0) } == 0;
+        if !done {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        done
+    });
+    assert!(done, "cannot unmount {}: {}", at.display(), io::Error::last_os_error());
 }

@@ -281,11 +281,14 @@ impl App {
         let device = self.tree.mount(ROOT).map_or("", |m| m.source.rsplit('/').next().unwrap_or_default());
         let (x, _) = buf.set_stringn(area.x, y, device, area.width as usize / 2, BOLD);
         buf.set_string(x + 2, y, text::size(space.size), SOFT);
-        let sum = match &self.dialog {
-            Some(Dialog::Confirm { sum, .. }) => *sum,
-            _ => self.marked,
+        // What goes on another disk makes no space on this one.
+        let on = |i: &Item| if self.tree.entry(*i).is_dir() { self.tree.entry(*i).dir } else { i.dir };
+        let same = |i: &Item| self.tree.dirs[on(i) as usize].filesystem == self.tree.dirs[ROOT as usize].filesystem;
+        let (sum, counts) = match &self.dialog {
+            Some(Dialog::Confirm { sum, victims, .. }) => (*sum, victims.iter().all(|v| same(&v.item))),
+            _ => (self.marked, self.marks.iter().all(same)),
         };
-        let (now, after) = (text::size(space.free), text::size(space.free + sum.frees));
+        let (now, after) = (text::size(space.free), text::size(space.free + if counts { sum.frees } else { 0 }));
         let changes = now != after;
         let free = if changes { format!("{now} free, {after} after") } else { format!("{now} free") };
         right(buf, area, y, x + 12, &free, if changes { PLAIN } else { SOFT });

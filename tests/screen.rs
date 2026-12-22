@@ -3,6 +3,7 @@
 mod common;
 
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use ratatui::Terminal;
@@ -507,4 +508,37 @@ fn what_a_subvolume_gives_back_is_said() {
     let Action::Delete(victims) = s.press("dy\n") else { panic!("nothing to delete") };
     s.delete(&victims);
     assert!(s.show(100, 24).contains("Deleted iso, 900.0 KiB freed"));
+}
+
+/// A scan goes on to other disks. What goes there makes no space on this one.
+#[test]
+fn free_space_is_that_of_the_same_disk() {
+    let Some(r) = common::place_to_delete("screen-disks") else { return };
+    let (scanned, other) = (r.join("scanned"), r.join("other"));
+    fs::create_dir(&scanned).unwrap();
+    fs::create_dir(&other).unwrap();
+    if !common::mount(None, &scanned) {
+        return;
+    }
+    fs::write(scanned.join("small"), [7; 5000]).unwrap();
+    fs::create_dir(scanned.join("disk")).unwrap();
+    assert!(common::mount(Some(&other), &scanned.join("disk")));
+    // Enough to change the number wherever the unit is GiB.
+    let big = fs::File::create(other.join("big")).unwrap();
+    assert_eq!(unsafe { libc::posix_fallocate(big.as_raw_fd(), 0, 1 << 30) }, 0);
+    drop(big);
+
+    let tree = scan(&scanned, &Options { threads: 4, ..Options::default() }, &Progress::default()).unwrap();
+    let mut s = Screen { app: App::new(tree, false), root: PathBuf::new(), size: (100, 24) };
+    let line = |s: &mut Screen| s.show(100, 24).lines().next().unwrap().to_owned();
+    s.key(KeyCode::Right);
+    s.press(" ");
+    assert!(line(&mut s).contains("MiB free") && !line(&mut s).contains("after"), "{}", line(&mut s));
+    s.press("d");
+    let text = s.show(100, 24);
+    assert!(text.contains("Frees  1.0 GiB") && !text.contains("after"), "{text}");
+    drop(s);
+    common::unmount(&scanned.join("disk"));
+    common::unmount(&scanned);
+    fs::remove_dir_all(r).unwrap();
 }

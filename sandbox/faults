@@ -82,6 +82,7 @@ FAULTS = [
     ("subvolumes are entered", "src/delete.rs", "} else if from.dev != to.dev {", "} else if false {"),
     ("folders mounted elsewhere are emptied", "src/delete.rs", "self.mounted.get(&(to.dev, to.ino))", "self.mounted.get(&(0, to.ino))"),
     ("a stop is not heard", "src/delete.rs", "load(Ordering::Relaxed);\n        self.out.stopped\n", "load(Ordering::Relaxed);\n        false\n"),
+    ("what goes on another disk makes space on this one", "src/ui/draw.rs", "if counts { sum.frees } else { 0 }", "sum.frees"),
     ("yes counts without the question on the screen", "src/ui/mod.rs", "if !self.asked.get() => {}", "if false => {}"),
     ("Frees counts what stays behind a mount", "src/tree.rs", "if self.dirs[i].apart {", "if false {"),
 ]
