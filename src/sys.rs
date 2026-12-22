@@ -131,6 +131,42 @@ pub fn wait_for_key(time: Duration) -> io::Result<()> {
     }
 }
 
+/// Whose files can be taken out of a folder.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Removable {
+    All,
+    /// As in `/tmp`.
+    Own,
+    None,
+}
+
+fn allows(folder: &OwnedFd, what: libc::c_int) -> bool {
+    unsafe { libc::faccessat(folder.as_raw_fd(), c".".as_ptr(), what, libc::AT_EACCESS) == 0 }
+}
+
+/// Can what is in a folder be listed?
+pub fn is_readable(folder: &OwnedFd) -> bool {
+    allows(folder, libc::R_OK)
+}
+
+pub fn removable(folder: &OwnedFd) -> Removable {
+    match statx(folder.as_raw_fd(), c"", libc::AT_EMPTY_PATH) {
+        Ok(st) if !allows(folder, libc::W_OK | libc::X_OK) || is_fixed(&st) => Removable::None,
+        Ok(st) if st.stx_mode as u32 & libc::S_ISVTX != 0 && !is_own(&st) => Removable::Own,
+        _ => Removable::All,
+    }
+}
+
+/// Made unchangeable with `chattr`, also for root.
+pub fn is_fixed(st: &libc::statx) -> bool {
+    st.stx_attributes & (libc::STATX_ATTR_IMMUTABLE | libc::STATX_ATTR_APPEND) as u64 != 0
+}
+
+pub fn is_own(st: &libc::statx) -> bool {
+    let me = unsafe { libc::geteuid() };
+    me == 0 || st.stx_uid == me
+}
+
 /// Says when something is mounted or unmounted.
 pub struct MountWatch(Option<std::fs::File>);
 

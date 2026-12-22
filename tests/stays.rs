@@ -758,6 +758,45 @@ fn a_file_held_without_being_open_is_not_freed() {
     fs::remove_dir_all(r).unwrap();
 }
 
+/// A folder that cannot be written keeps its files, as in the module cache of Go.
+#[test]
+fn what_cannot_be_removed_is_not_promised() {
+    let Some(r) = common::place_to_delete("stays-shut") else { return };
+    file(r.join("cache/mod/a"), 8 * MIB);
+    file(r.join("cache/mod/sub/b"), 2 * MIB);
+    file(r.join("cache/c"), MIB);
+    let shut = |mode| fs::set_permissions(r.join("cache/mod"), fs::Permissions::from_mode(mode)).unwrap();
+    shut(0o555);
+    let mut s = Session::new(&r);
+    let text = s.ask(&["cache"]);
+    assert!(text.contains("Frees  3.0 MiB") && text.contains("Locked 8.0 MiB, cache/mod") && !text.contains("Stays"), "{text}");
+    assert!(text.contains("1 marked, frees 3.0 MiB"), "{text}");
+    let text = s.yes(&mut || {});
+    assert!(text.contains("Deleted part of cache/, 3.0 MiB freed"), "{text}");
+    // Only what is in it is locked, and it can be seen before.
+    s.key(KeyCode::Esc);
+    shut(0o755);
+    let text = s.ask(&["cache"]);
+    assert!(text.contains("Frees  8.0 MiB") && !text.contains("Locked"), "{text}");
+    fs::remove_dir_all(r).unwrap();
+}
+
+/// The same for a folder that was locked after the scan.
+#[test]
+fn what_was_locked_since_the_scan_is_not_promised() {
+    let Some(r) = common::place_to_delete("stays-shut-since") else { return };
+    for (folder, mode, question) in [("a", 0o600, "Frees  0 B"), ("a", 0o300, "Frees  0 B"), ("a/b", 0o300, "Frees  1.0 MiB"), ("a/b", 0o600, "Frees  1.0 MiB")] {
+        file(r.join("a/small"), MIB);
+        file(r.join("a/b/big"), 8 * MIB);
+        let mut s = Session::new(&r);
+        fs::set_permissions(r.join(folder), fs::Permissions::from_mode(mode)).unwrap();
+        let text = s.ask(&["a"]);
+        fs::set_permissions(r.join(folder), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(text.contains(question) && text.contains("Locked"), "{folder} {mode:o}: {text}");
+    }
+    fs::remove_dir_all(r).unwrap();
+}
+
 /// Both copies go and one of them is open: that one gives the data back, later.
 #[test]
 fn an_open_copy_holds_the_data_of_the_others() {

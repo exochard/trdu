@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::mounts::{Knows, Mount, Mounts};
 use crate::scan::Progress;
-use crate::sys::{self, ExtentMap};
-use crate::tree::{INLINE_BLOCK, Item, Last, NO_ENTRY, Promises, ROOT, SharedRange, Totals, Tree, distinct, flag};
+use crate::sys::{self, ExtentMap, Removable};
+use crate::tree::{Entry, INLINE_BLOCK, Item, Last, NO_ENTRY, Promises, ROOT, SharedRange, Totals, Tree, distinct, flag};
 
 /// How much one file occupies.
 #[derive(Clone, Copy, Default)]
@@ -207,6 +207,22 @@ impl<'a> Folders<'a> {
         ((sys::device(&st), st.stx_ino) == (was.dev, was.ino)).then_some((st.stx_blocks * 512, st.stx_size))
     }
 
+    /// What cannot be taken out of a folder: what the scan could not enter, all of it if the
+    /// folder is not to be changed, and the files of others in one like `/tmp`.
+    fn locked(&mut self, dir: u32) -> Vec<Item> {
+        let tree = self.tree;
+        let Ok(folder) = self.open(dir) else { return Vec::new() };
+        let from = sys::removable(folder);
+        let others = |i: Item| CString::new(tree.name(i).as_bytes()).is_ok_and(|name| sys::statx(folder.as_raw_fd(), &name, libc::AT_SYMLINK_NOFOLLOW).is_ok_and(|st| !sys::is_own(&st)));
+        let stays = |i: Item, e: &Entry| from == Removable::None || e.has(flag::SKIPPED | flag::UNREADABLE) || from == Removable::Own && others(i);
+        tree.children(dir).filter(|(i, e)| stays(*i, e)).map(|(i, _)| i).collect()
+    }
+
+    /// A folder that cannot be reached or read keeps everything below it.
+    fn is_shut(&mut self, dir: u32) -> bool {
+        self.open(dir).map_or_else(|e| !is_gone(&e), |folder| !sys::is_readable(folder))
+    }
+
     /// `Err` if nobody can say.
     pub fn file(&mut self, item: Item) -> io::Result<There<'_>> {
         let tree = self.tree;
@@ -238,6 +254,10 @@ pub struct Seen {
     /// What folders occupy by themselves, as in `Dir::itself`. It changes with what is in them.
     pub(crate) folders: Vec<(u32, (u64, u64))>,
     pub(crate) shared: Vec<SharedRange>,
+    /// What was to go and cannot be removed.
+    pub(crate) locked: HashSet<Item>,
+    /// Folders that cannot be reached or read.
+    pub(crate) shut: HashSet<u32>,
 }
 
 /// Files looked at by one thread before it asks for more.
@@ -255,6 +275,7 @@ fn look_at(tree: &Tree, mut items: Vec<Item>, dirs: impl IntoIterator<Item = u32
     let turns = [const { Mutex::new(()) }; 64];
     let work = || {
         let (mut eye, mut folders, mut files, mut sizes) = (Eye::default(), Folders::new(tree), Vec::new(), Vec::new());
+        let (mut locked, mut shut) = (Vec::new(), Vec::new());
         while let Some(part) = items.chunks(PART).nth(next.fetch_add(1, Ordering::Relaxed)) {
             if progress.stop.load(Ordering::Relaxed) {
                 break;
@@ -262,6 +283,10 @@ fn look_at(tree: &Tree, mut items: Vec<Item>, dirs: impl IntoIterator<Item = u32
             for item in part {
                 if item.at == NO_ENTRY {
                     sizes.extend(folders.itself(item.dir).map(|now| (item.dir, now)));
+                    if !keeps {
+                        locked.extend(folders.locked(item.dir));
+                        shut.extend(folders.is_shut(item.dir).then_some(item.dir));
+                    }
                     continue;
                 }
                 // What cannot be looked at cannot be deleted either, and stays as it was.
@@ -269,12 +294,19 @@ fn look_at(tree: &Tree, mut items: Vec<Item>, dirs: impl IntoIterator<Item = u32
                     Ok(There::Nothing) => None,
                     Ok(There::Another(st)) => Some(Look::replaced_by(&st)),
                     Ok(There::Same(folder, name, st)) => {
-                        let Some(mount) = mounts.index(st.stx_mnt_id) else { continue };
+                        locked.extend(sys::is_fixed(&st).then_some(*item));
+                        let Some(mount) = mounts.index(st.stx_mnt_id) else {
+                            locked.push(*item);
+                            continue;
+                        };
                         let _turn = (st.stx_nlink > 1).then(|| turns[st.stx_ino as usize % turns.len()].lock());
                         let shares = tree.entry(*item).has(flag::SHARED);
                         Some(Look::at(&mut eye, &st, &mounts.list[mount as usize], open(folder, &name, &st), keeps, shares, *item))
                     }
-                    Err(_) => continue,
+                    Err(_) => {
+                        locked.push(*item);
+                        continue;
+                    }
                 };
                 files.push((*item, found));
             }
@@ -283,6 +315,8 @@ fn look_at(tree: &Tree, mut items: Vec<Item>, dirs: impl IntoIterator<Item = u32
         let mut all = all.lock().unwrap_or_else(|e| e.into_inner());
         all.files.extend(files);
         all.folders.extend(sizes);
+        all.locked.extend(locked);
+        all.shut.extend(shut);
         all.shared.extend(eye.shared);
     };
     std::thread::scope(|s| {
@@ -306,7 +340,13 @@ pub(crate) fn open(folder: &OwnedFd, name: &CStr, st: &libc::statx) -> io::Resul
 /// data or an inode with them.
 pub fn before_delete(tree: &Tree, items: &[Item], threads: usize, progress: &Progress) -> Seen {
     let goes = tree.reach(items);
-    let mut seen = look_at(tree, tree.files_in(&goes), goes.dirs(), false, threads, progress);
+    let mut seen = look_at(tree, tree.files_in(&goes), goes.dirs().chain(items.iter().map(|i| i.dir)), false, threads, progress);
+    if !seen.shut.is_empty() {
+        let shut: HashSet<u32> = goes.dirs().filter(|d| seen.shut.contains(d)).collect();
+        let below = tree.below(|d| shut.contains(&d));
+        seen.locked.extend((0..).zip(below).filter(|(_, stays)| *stays).flat_map(|(d, _)| tree.children(d).map(|(i, _)| i)));
+    }
+    seen.locked.retain(|i| goes.has(*i));
     let numbers = seen.files.iter().filter_map(|(_, l)| l.filter(|l| l.names > 1).map(|l| (l.id, l.names))).collect();
     let others = tree.around(&|i| goes.has(i), &seen.shared, numbers);
     let more = look_at(tree, others, [], true, threads, progress);

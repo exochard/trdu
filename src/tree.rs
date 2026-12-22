@@ -699,6 +699,28 @@ impl Tree {
         Reach { dirs: self.below(|d| folders.contains(&d)), files: items.iter().copied().collect() }
     }
 
+    /// What goes of these items when the `locked` ones stay, and with them every folder they are
+    /// in.
+    pub(crate) fn without(&self, items: &[Item], locked: &HashSet<Item>) -> Vec<Item> {
+        let mut stays = vec![false; self.dirs.len()];
+        for i in locked {
+            stays[i.dir as usize] = true;
+            stays.get_mut(self.entry(*i).dir as usize).into_iter().for_each(|s| *s = true);
+        }
+        for (n, d) in self.dirs.iter().enumerate().skip(1).rev() {
+            stays[d.parent as usize] |= stays[n] || d.apart && !d.gone;
+        }
+        let (mut goes, mut look) = (Vec::new(), items.to_vec());
+        while let Some(i) = look.pop() {
+            match self.entry(i).dir {
+                NOT_A_DIR if locked.contains(&i) => {}
+                d if d == NOT_A_DIR || !stays[d as usize] => goes.push(i),
+                d => look.extend(self.children(d).filter(|(_, e)| !e.is_dir() || !self.dirs[e.dir as usize].apart).map(|(i, _)| i)),
+            }
+        }
+        goes
+    }
+
     /// The files among these items and in their folders. What the scan could not look at is
     /// left out.
     pub(crate) fn files_in(&self, reach: &Reach) -> Vec<Item> {

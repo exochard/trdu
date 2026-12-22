@@ -39,7 +39,7 @@ pub(crate) enum Dialog {
     Info,
     /// The filesystem of this folder, and what the scan found on it (`Tree::on_filesystem`).
     Disk { volume: Volume, here: (u64, u64) },
-    /// `rest` is what does not come back with it, and because of whom.
+    /// `sum` is of what can go. `rest` is what does not come back with it, and because of whom.
     Confirm { victims: Vec<Victim>, sum: Together, yes: bool, rest: Rest },
     /// What could not be deleted, and what was.
     Kept { out: Outcome, done: String },
@@ -83,6 +83,8 @@ pub struct Rest {
     pub shared: (u64, String),
     /// Programs have it open.
     pub open: (u64, String),
+    /// It cannot be removed from the folder it is in.
+    pub locked: (u64, String),
 }
 
 /// ` and 8 more` after the first of `n`.
@@ -524,7 +526,8 @@ impl App {
     }
 
     /// Asks about a delete, with what the new look at the files found.
-    pub fn ask(&mut self, victims: Vec<Victim>, seen: Seen) {
+    pub fn ask(&mut self, victims: Vec<Victim>, mut seen: Seen) {
+        let locked = std::mem::take(&mut seen.locked);
         self.tree.update(&[], seen);
         let there = |v: &Victim| !self.tree.entry(v.item).has(flag::GONE);
         let (mut victims, gone): (Vec<Victim>, Vec<Victim>) = victims.into_iter().partition(there);
@@ -542,15 +545,23 @@ impl App {
         victims.sort_by_key(|v| std::cmp::Reverse(self.tree.disk(self.tree.entry(v.item))));
         let items: Vec<Item> = victims.iter().map(|v| v.item).collect();
         let first = |names: Vec<String>| names.first().map_or(String::new(), |name| format!("{name}{}", more(names.len())));
-        let sum = self.tree.together(&items);
-        let shared = sum.disk.saturating_sub(sum.frees + sum.maybe);
+        let all = self.tree.together(&items);
+        let shared = all.disk.saturating_sub(all.frees + all.maybe);
         let with = if shared > 0 { self.used_by(&items).0 } else { Vec::new() };
-        let (open, files) = self.tree.open(&items);
+        let goes = self.tree.without(&items, &locked);
+        let sum = self.tree.together(&goes);
+        let (open, files) = self.tree.open(&goes);
         let programs = if open > 0 { volume::programs_with(&files.iter().map(|i| self.tree.identity(*i)).map(|(dev, ino, _)| (dev, ino)).collect()) } else { Vec::new() };
+        let folders: BTreeSet<Item> = locked.iter().filter_map(|i| self.tree.item_of(i.dir)).collect();
+        let held = if locked.is_empty() { 0 } else { (all.frees + all.maybe).saturating_sub(sum.frees + sum.maybe) };
         let rest = Rest {
             shared: (shared, first(with.into_iter().map(|(name, _)| name).collect())),
             open: (open, first(programs)),
+            locked: (held, first(folders.into_iter().map(|i| self.path_here(i)).filter(|name| !name.is_empty()).collect())),
         };
+        if !self.marks.is_empty() {
+            self.marked = sum;
+        }
         self.dialog = Some(Dialog::Confirm { sum, victims, yes: false, rest });
     }
 

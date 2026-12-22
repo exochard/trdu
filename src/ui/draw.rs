@@ -673,7 +673,7 @@ impl App {
         let longest = paths.iter().map(|p| width(p)).max().unwrap_or(0);
         let columns = (longest + 16).clamp(64, 110).min(area.width);
         let room = columns.saturating_sub(4) as usize;
-        let rest = [("Stays  ", ", shared with ", &rest.shared), ("Open   ", ", ", &rest.open)];
+        let rest = [("Stays  ", ", shared with ", &rest.shared), ("Open   ", ", ", &rest.open), ("Locked ", ", ", &rest.locked)];
         let rest: Vec<_> = rest.into_iter().filter(|(.., (size, _))| *size > 0).collect();
         // One item is named in full, on as many lines as that takes.
         let whole = match &paths[..] {
