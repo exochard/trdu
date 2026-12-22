@@ -50,7 +50,7 @@ impl Terminal {
         let (ours, theirs) = unsafe { (File::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
         let mut c = Command::new(env!("CARGO_BIN_EXE_trdu"));
         c.args(args).arg(folder).env("TERM", "xterm-256color").env("SHELL", "/bin/true");
-        c.env("XDG_STATE_HOME", folder.with_file_name("state"));
+        c.env("XDG_STATE_HOME", folder.with_file_name("state")).env("XDG_DATA_HOME", folder.with_file_name("data"));
         c.stdin(Stdio::from(theirs.try_clone().unwrap())).stdout(Stdio::from(theirs.try_clone().unwrap())).stderr(Stdio::from(theirs));
         unsafe {
             c.pre_exec(move || {
@@ -176,17 +176,17 @@ fn in_both_views(name: &str, test: impl Fn(&str, &Path) + Sync) {
 }
 
 #[test]
-fn keys_delete_one_item_after_a_yes() {
+fn keys_delete_one_item_after_an_answer() {
     in_both_views("keys", |view, r| {
         let mut t = Terminal::open(&[view], &r.join("scan"), false);
         t.wait_for("help");
         t.press("d");
-        t.wait_for("yes");
+        t.wait_for("delete");
         answer(&mut t, "\r");
         answer(&mut t, "d");
-        t.wait_for("yes");
+        t.wait_for("delete");
         assert!(r.join("scan/first/1").exists(), "no is chosen at first");
-        answer(&mut t, "l\r");
+        answer(&mut t, "y\r");
         t.wait_for("Deleted");
         assert!(!r.join("scan/first").exists() && r.join("scan/second/y").exists() && r.join("scan/third").exists());
         t.press("q");
@@ -203,8 +203,8 @@ fn an_error_waits_for_an_answer() {
             let mut t = Terminal::open(&[view], &r.join("scan"), false);
             t.wait_for("help");
             t.press("jd");
-            t.wait_for("yes");
-            answer(&mut t, "l\r");
+            t.wait_for("delete");
+            answer(&mut t, "y\r");
             t.wait_for("denied");
             // `y` may come before or after `shut`; after the question nothing moves.
             let y_was_there = y.exists();
@@ -252,7 +252,7 @@ fn a_closed_terminal_ends_it() {
             let mut t = Terminal::open(&[view], &r.join("scan"), deaf);
             t.wait_for("help");
             t.press("d");
-            t.wait_for("yes");
+            t.wait_for("delete");
             t.hang_up();
             assert!(t.ends(), "deaf: {deaf}");
             let signal = t.program.wait().unwrap().signal();
@@ -263,7 +263,7 @@ fn a_closed_terminal_ends_it() {
 }
 
 /// Keys that were on their way before the question came do not answer it, and the keys
-/// that move in the list do not move to `yes`.
+/// that move in the list do not move to another answer.
 #[test]
 fn free_space_is_kept_up_to_date() {
     in_both_views("space", |view, r| {
@@ -299,7 +299,7 @@ fn a_long_paste_leaves_no_answer_behind() {
             t.wait_for("\x1b[?2004h");
             t.wait_for("help");
             t.press(&paste);
-            t.wait_for("yes");
+            t.wait_for("delete");
             answer(&mut t, key);
             t.idle();
             assert!(r.join("scan/first/1").exists() && r.join("scan/second/y").exists(), "{key:?}");
@@ -308,7 +308,7 @@ fn a_long_paste_leaves_no_answer_behind() {
         let mut t = Terminal::open(&[view], &r.join("scan"), false);
         t.wait_for("help");
         t.press("d");
-        t.wait_for("yes");
+        t.wait_for("delete");
         answer(&mut t, "\x1b[200~y\r\x1b[201~");
         t.idle();
         assert!(r.join("scan/first/1").exists());
@@ -325,11 +325,11 @@ fn keys_typed_before_a_far_terminal_shows_the_question_do_not_answer() {
         t.far.store(500, Ordering::Relaxed);
         t.press("d");
         std::thread::sleep(Duration::from_millis(250));
-        t.keys.as_mut().unwrap().write_all(b"l\r").unwrap();
+        t.keys.as_mut().unwrap().write_all(b"y\r").unwrap();
         std::thread::sleep(Duration::from_millis(500));
         assert!(r.join("scan/first/1").exists(), "nobody saw the question");
         // Now it is there, and the same keys answer it.
-        t.press("l\r");
+        t.press("y\r");
         t.wait_for("Deleted");
         assert!(!r.join("scan/first").exists());
     });
@@ -349,10 +349,10 @@ fn a_late_answer_does_not_count_for_the_next_question() {
         t.far.store(500, Ordering::Relaxed);
         t.press("d");
         std::thread::sleep(Duration::from_millis(250));
-        t.press("l\r");
+        t.press("y\r");
         std::thread::sleep(Duration::from_millis(900));
         assert!(r.join("scan/first/1").exists(), "nobody saw the question");
-        t.press("l\r");
+        t.press("y\r");
         t.wait_for("Deleted");
     });
 }
@@ -368,10 +368,10 @@ fn a_question_that_comes_into_view_later_is_no_older_than_that() {
         std::thread::sleep(Duration::from_millis(200));
         t.far.store(500, Ordering::Relaxed);
         t.resize(100, 30);
-        t.press("l\r");
+        t.press("y\r");
         std::thread::sleep(Duration::from_millis(700));
         assert!(r.join("scan/first/1").exists(), "nobody saw the question");
-        t.press("l\r");
+        t.press("y\r");
         t.wait_for("Deleted");
     });
 }
@@ -386,7 +386,7 @@ fn what_the_question_cuts_in_two_is_no_answer() {
             t.far.store(100, Ordering::Relaxed);
             t.typed.lock().unwrap().extend(end.bytes());
             t.press(start);
-            t.wait_for("yes");
+            t.wait_for("delete");
             t.idle();
             assert!(r.join("scan/first/1").exists(), "{end:?}");
             t.press("n");
@@ -405,7 +405,7 @@ fn a_terminal_that_does_not_answer_can_delete() {
         t.far.store(60_000, Ordering::Relaxed);
         t.press("d");
         std::thread::sleep(Duration::from_millis(2300));
-        t.keys.as_mut().unwrap().write_all(b"l\r").unwrap();
+        t.keys.as_mut().unwrap().write_all(b"y\r").unwrap();
         let start = Instant::now();
         while r.join("scan/first").exists() {
             assert!(start.elapsed() < Duration::from_secs(5));
@@ -449,11 +449,11 @@ fn keys_that_keep_coming_do_not_answer() {
 #[test]
 fn typing_ahead_deletes_nothing() {
     in_both_views("ahead", |view, r| {
-        for keys in ["dj\r", "dk\r", "d\x1b[B\r", "dl\r", "dy\r", "d\t\r"] {
+        for keys in ["dj\r", "dk\r", "d\x1b[B\r", "dl\r", "dy\r", "dt\r", "d\t\r"] {
             let mut t = Terminal::open(&[view], &r.join("scan"), false);
             t.wait_for("help");
             t.press(keys);
-            t.wait_for("yes");
+            t.wait_for("delete");
             t.idle();
             assert!(r.join("scan/first/1").exists() && r.join("scan/second/y").exists(), "{keys:?}");
             t.press("j\r");
@@ -467,6 +467,254 @@ fn typing_ahead_deletes_nothing() {
 fn answer(t: &mut Terminal, keys: &str) {
     t.idle();
     t.press(keys);
+}
+
+#[test]
+fn a_move_to_the_trash_is_undone() {
+    in_both_views("undo", |view, r| {
+        let (files, info) = (r.join("data/Trash/files"), r.join("data/Trash/info"));
+        let mut t = Terminal::open(&[view], &r.join("scan"), false);
+        t.wait_for("help");
+        for name in ["first", "second"] {
+            t.press("d");
+            t.wait_for("trash");
+            // The second answer, after `no`.
+            answer(&mut t, "l\r");
+            t.wait_for("Moved");
+            t.wait_for("undo");
+            assert!(!r.join("scan").join(name).exists() && files.join(name).exists() && info.join(format!("{name}.trashinfo")).exists());
+        }
+        // The last one first. Another one with its name is not replaced, and does not stand in the
+        // way of the move before.
+        fs::create_dir(r.join("scan/second")).unwrap();
+        fs::write(r.join("scan/second/new"), vec![7; 700 << 10]).unwrap();
+        t.press("z");
+        t.wait_for("there");
+        assert!(files.join("second/y").exists() && !r.join("scan/second/y").exists());
+        answer(&mut t, "\r");
+        // And it is listed.
+        t.wait_for("700.0");
+        answer(&mut t, "z");
+        t.wait_for("back");
+        assert!(r.join("scan/first/1").exists() && files.join("second/y").exists());
+        fs::remove_dir_all(r.join("scan/second")).unwrap();
+        answer(&mut t, "z");
+        t.wait_for("second");
+        assert!(r.join("scan/second/shut/x").exists() && fs::read_dir(&info).unwrap().count() == 0);
+        answer(&mut t, "z");
+        t.wait_for("hing to undo");
+        t.press("q");
+        assert!(t.ends());
+    });
+}
+
+#[test]
+fn the_trash_gives_back_and_is_emptied() {
+    in_both_views("empty", |view, r| {
+        let (files, info) = (r.join("data/Trash/files"), r.join("data/Trash/info"));
+        let mut t = Terminal::open(&[view], &r.join("scan"), false);
+        t.wait_for("help");
+        t.press("  d");
+        t.wait_for("trash");
+        answer(&mut t, "t\r");
+        t.wait_for("Moved");
+        assert!(files.join("first").exists() && files.join("second").exists() && r.join("scan/third").exists());
+        t.press("T");
+        t.wait_for("back");
+        // The largest first.
+        answer(&mut t, "jz");
+        t.wait_for("back");
+        assert!(r.join("scan/second/y").exists() && files.join("first").exists());
+        // Another look at the trash, and at nothing else.
+        fs::write(files.join("dropped"), "x").unwrap();
+        answer(&mut t, "r");
+        t.wait_for("dropped");
+        fs::remove_file(files.join("dropped")).unwrap();
+        answer(&mut t, "r");
+        t.idle();
+        // The view goes with the user, there and back.
+        let other = if view == "--simple" { "advanced\n" } else { "simple\n" };
+        answer(&mut t, "v");
+        t.idle();
+        assert_eq!(fs::read_to_string(r.join("state/trdu/view")).unwrap(), other);
+        // One key means something in one of the two only.
+        answer(&mut t, "\x1b");
+        t.idle();
+        t.press("s");
+        t.idle();
+        assert_eq!(String::from_utf8_lossy(&t.seen.lock().unwrap()).contains("advanced"), other == "simple\n");
+        answer(&mut t, "vT");
+        t.wait_for("empty");
+        // What is typed before the question is there does not empty it.
+        answer(&mut t, "ey\r");
+        t.wait_for("delete");
+        t.idle();
+        assert!(files.join("first/1").exists());
+        t.press("\r");
+        answer(&mut t, "e");
+        t.wait_for("delete");
+        answer(&mut t, "y\r");
+        t.wait_for("Deleted");
+        assert!(fs::read_dir(&files).unwrap().count() == 0 && fs::read_dir(&info).unwrap().count() == 0);
+        // The list from before knows what is back and that nothing is left to undo.
+        answer(&mut t, "\x1b");
+        t.wait_for("second");
+        answer(&mut t, "z");
+        t.wait_for("hing to undo");
+        answer(&mut t, "\x1b[Hd");
+        t.wait_for("delete");
+        answer(&mut t, "y\r");
+        t.wait_for("Deleted");
+        assert!(!r.join("scan/second").exists() && r.join("scan/third").exists());
+        t.press("q");
+        assert!(t.ends());
+    });
+}
+
+/// A folder and something that was in it come back together, whichever is listed first.
+#[test]
+fn a_folder_comes_back_before_what_was_in_it() {
+    in_both_views("nested", |view, r| {
+        for (name, from, file) in [("inner", "new/inner", "x"), ("new", "new", "y")] {
+            fs::create_dir_all(r.join("data/Trash/files").join(name)).unwrap();
+            fs::create_dir_all(r.join("data/Trash/info")).unwrap();
+            fs::write(r.join("data/Trash/files").join(name).join(file), vec![7; if name == "inner" { 90 << 10 } else { 4 << 10 }]).unwrap();
+            fs::write(r.join(format!("data/Trash/info/{name}.trashinfo")), format!("[Trash Info]\nPath={}\nDeletionDate=2026-12-01T10:00:00\n", r.join("scan").join(from).display())).unwrap();
+        }
+        let mut t = Terminal::open(&[view], &r.join("scan"), false);
+        t.wait_for("help");
+        t.press("T");
+        t.wait_for("inner");
+        answer(&mut t, "*z");
+        t.wait_for("back");
+        assert!(r.join("scan/new/y").exists() && r.join("scan/new/inner/x").exists());
+        answer(&mut t, "\x1b");
+        t.wait_for("new");
+        t.press("q");
+        assert!(t.ends());
+    });
+}
+
+/// Another program writes into a folder that is on its way, and puts something else in its place:
+/// what is in the trash cannot go back, and the list has what is there now.
+#[test]
+fn what_changed_on_the_way_is_said() {
+    in_both_views("stuck", |view, r| {
+        let (doc, trash) = (r.join("scan/doc"), r.join("data/Trash"));
+        fs::remove_dir_all(r.join("scan")).unwrap();
+        fs::write(r.join("third"), vec![7; 300 << 10]).unwrap();
+        for _ in 0..20 {
+            // All of them are looked at again once they are in the trash, which takes a moment.
+            let parts: Vec<String> = (0..300).map(|n| n.to_string()).collect();
+            parts.iter().for_each(|n| fs::create_dir_all(doc.join(n)).unwrap());
+            let mut t = Terminal::open(&[view], &r.join("scan"), false);
+            t.wait_for("help");
+            t.press("d");
+            t.wait_for("trash");
+            let said = std::thread::scope(|s| {
+                s.spawn(|| {
+                    let start = Instant::now();
+                    while fs::hard_link(r.join("third"), &doc).is_err() && start.elapsed() < LONG {}
+                    parts.iter().for_each(|n| drop(fs::write(trash.join("files/doc").join(n).join("new"), "new")));
+                });
+                answer(&mut t, "t\r");
+                t.wait_for_one(&["in the trash now", "Moved"])
+            });
+            if said == 0 {
+                assert!(doc.is_file() && trash.join("files/doc").is_dir());
+                answer(&mut t, "\r");
+                t.wait_for("300.0");
+                answer(&mut t, "z");
+                t.wait_for("there now");
+                return;
+            }
+            // Too late. Another try, without the program.
+            drop(t);
+            fs::remove_file(&doc).unwrap();
+            fs::remove_dir_all(r.join("data")).unwrap();
+        }
+        panic!("it never happened");
+    });
+}
+
+/// Something that is gone already may have made place for another one with its name.
+#[test]
+fn the_note_of_the_next_one_stays() {
+    in_both_views("next-note", |view, r| {
+        let trash = r.join("data/Trash");
+        for part in ["files", "info"] {
+            fs::create_dir_all(trash.join(part)).unwrap();
+        }
+        fs::write(trash.join("files/old"), "x").unwrap();
+        fs::write(trash.join("info/old.trashinfo"), "[Trash Info]\nPath=/old\n").unwrap();
+        let mut t = Terminal::open(&[view], &r.join("scan"), false);
+        t.wait_for("help");
+        t.press("T");
+        t.wait_for("back");
+        answer(&mut t, "d");
+        t.wait_for("delete");
+        fs::remove_file(trash.join("files/old")).unwrap();
+        fs::write(trash.join("info/old.trashinfo"), "[Trash Info]\nPath=/next\n").unwrap();
+        answer(&mut t, "y\r");
+        t.wait_for("lready gone");
+        assert!(trash.join("info/old.trashinfo").exists());
+        t.press("\x03");
+        assert!(t.ends());
+    });
+}
+
+/// With `-r` one can look into the trash, and that is all.
+#[test]
+fn read_only_leaves_the_trash_alone() {
+    in_both_views("trash-readonly", |view, r| {
+        fs::create_dir_all(r.join("data/Trash/files/old")).unwrap();
+        fs::create_dir(r.join("data/Trash/info")).unwrap();
+        fs::write(r.join("data/Trash/files/old/x"), "x").unwrap();
+        fs::write(r.join("data/Trash/info/old.trashinfo"), format!("[Trash Info]\nPath={}\nDeletionDate=2026-12-01T10:00:00\n", r.join("scan/old").display())).unwrap();
+        for args in [&[view, "-r"][..], &[view, "-rr"]] {
+            let mut t = Terminal::open(args, &r.join("scan"), false);
+            t.wait_for("help");
+            for key in ["d", "z"] {
+                t.press(key);
+                t.wait_for("Read-only");
+                t.press("t\ry\r\x1b");
+                t.idle();
+            }
+            t.press("T");
+            t.wait_for("back");
+            for key in ["z", "d", "e"] {
+                answer(&mut t, "j");
+                t.press(key);
+                t.wait_for("Read-only");
+                t.press("y\r");
+            }
+            t.press("\x03");
+            assert!(t.ends());
+            assert!(r.join("data/Trash/files/old/x").exists() && r.join("data/Trash/info/old.trashinfo").exists() && r.join("scan/first/1").exists());
+            assert!(!r.join("scan/old").exists() && !r.join("state").exists());
+        }
+    });
+}
+
+/// A folder that cannot go as a whole is asked about, and the rest goes.
+#[test]
+fn what_cannot_be_moved_is_said() {
+    in_both_views("trash-error", |view, r| {
+        let mut t = Terminal::open(&[view], &r.join("scan"), false);
+        t.wait_for("help");
+        t.press("  d");
+        t.wait_for("trash");
+        t.idle();
+        fs::write(r.join("scan/first/new"), "new").unwrap();
+        t.press("t\r");
+        t.wait_for("holds");
+        assert!(r.join("scan/second").exists(), "it waits for an answer");
+        answer(&mut t, "l\r");
+        t.wait_for("Moved");
+        assert!(r.join("scan/first/1").exists() && !r.join("scan/second").exists() && r.join("data/Trash/files/second/y").exists());
+        t.press("q");
+        assert!(t.ends());
+    });
 }
 
 /// The first start is simple. After that the view used last comes back, unless an option names

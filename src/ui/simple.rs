@@ -7,8 +7,8 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
-use super::draw::{BOLD, Keys, PLAIN, SOFT, back, right, sized, width, window};
-use super::{App, Dialog, Rest};
+use super::draw::{BOLD, Chosen, Keys, PLAIN, SOFT, TRASH_KEYS, back, right, sized, width, window};
+use super::{App, Dialog, Rest, shelf};
 use crate::delete::Victim;
 use crate::text;
 use crate::tree::{Item, ROOT, Share, Together, flag};
@@ -27,7 +27,9 @@ const KEYS: Keys = &[
     ("→  Enter", "open"),
     ("←", "back"),
     ("Space", "mark"),
-    ("d", "delete"),
+    ("d", "trash or delete"),
+    ("z", "undo a move to the trash"),
+    ("T", "open the trash"),
     ("/", "filter"),
     ("Esc", "clear filter, then marks"),
     ("r", "scan again"),
@@ -93,8 +95,12 @@ pub(super) fn page(area: Rect, rows: usize) -> usize {
     p.list.height.div_ceil(p.step).max(1) as usize
 }
 
-pub(super) fn help_length() -> usize {
-    KEYS.len() + 2 + SIGNS.len()
+fn keys(trash: bool) -> Keys {
+    if trash { TRASH_KEYS } else { KEYS }
+}
+
+pub(super) fn help_length(trash: bool) -> usize {
+    keys(trash).len() + 2 + SIGNS.len()
 }
 
 /// What comes back, as a range if there is room for one.
@@ -120,8 +126,8 @@ impl App {
         self.path_line(buf, area);
         match &self.dialog {
             None => self.simple_rows(buf, &parts(area, self.rows.len())),
-            Some(Dialog::Help { top, .. }) => help(buf, window_in(area), *top),
-            Some(Dialog::Confirm { victims, sum, each, yes, rest }) => self.simple_question(buf, window_in(area), (victims, each), sum, *yes, rest),
+            Some(Dialog::Help { top, .. }) => help(buf, window_in(area), *top, self.shelf.is_some()),
+            Some(Dialog::Confirm { victims, sum, each, choice, trash, rest }) => self.simple_question(buf, window_in(area), (victims, each), sum, (*choice, trash), rest),
             Some(_) => self.dialog(buf, window_in(area)),
         }
         self.simple_footer(buf, area);
@@ -130,13 +136,16 @@ impl App {
     /// The folder that the names of a question start from: this one, if all of them are in it.
     pub(super) fn names_from(&self, victims: &[Victim]) -> u32 {
         let here = self.tree.dir_path(self.dir);
-        if victims.iter().all(|v| v.path.starts_with(&here)) { self.dir } else { ROOT }
+        if self.shelf.is_none() && victims.iter().all(|v| v.path.starts_with(&here)) { self.dir } else { ROOT }
     }
 
     /// The path in the first line, if there is no room for all of it there.
     fn long_path(&self, columns: u16) -> Option<String> {
-        let path = text::name(self.tree.full_path(self.space_of()).as_os_str());
-        (text::width(&path) > columns as usize).then_some(path)
+        (text::width(&self.path_shown()) > columns as usize).then(|| self.path_shown())
+    }
+
+    fn path_shown(&self) -> String {
+        if self.shelf.is_some() { "Trash".into() } else { text::name(self.tree.full_path(self.space_of()).as_os_str()) }
     }
 
     /// Where this is, how large, and how much is free. A question needs the whole path, and what
@@ -144,7 +153,7 @@ impl App {
     fn path_line(&self, buf: &mut Buffer, area: Rect) {
         let area = Rect { x: area.x + 1, width: area.width - 2, height: 1, ..area };
         let (dir, asks) = (self.space_of(), matches!(self.dialog, Some(Dialog::Confirm { .. })));
-        let t = &self.tree.dirs[dir as usize].totals;
+        let t = self.totals_of(dir);
         let (mut size, (free, style)) = (text::disk(t.disk, t.at_most), self.free_after());
         let found = match self.note() {
             note if note.is_empty() || asks => String::new(),
@@ -152,7 +161,7 @@ impl App {
             note => format!("   {}", note.trim_end_matches(", 0 found")),
         };
         // What was looked for matters more than the free space, and that more than half a path.
-        let path = text::name(self.tree.full_path(dir).as_os_str());
+        let path = self.path_shown();
         let all = area.width as usize;
         if asks && text::width(&path) + 2 + text::width(&size) > all {
             size.clear();
@@ -191,9 +200,10 @@ impl App {
             text::keep_apart(&visible.iter().map(|(_, i)| self.path_here(*i)).collect::<Vec<_>>(), room)
         } else {
             // A file has no slash after its name.
-            let short = |i: Item| text::keep_both(&text::name(self.tree.name(i)), room + !self.tree.entry(i).is_dir() as usize);
+            let short = |i: Item| text::keep_both(&self.name_of(i), room + !self.tree.entry(i).is_dir() as usize);
             visible.iter().map(|(_, i)| short(*i)).collect()
         };
+        let folders = self.folders_at(list.x + p.block + 1, list.right() - 1);
         for (((n, i), name), y) in visible.into_iter().zip(names).zip((list.y..list.bottom()).step_by(p.step as usize)) {
             let (e, (frees, maybe)) = (self.tree.entry(i), self.tree.frees(i));
             let goes = self.marks.contains(&i) || self.goes.contains(&i);
@@ -211,7 +221,8 @@ impl App {
             let slash = if e.is_dir() { "/" } else { "" };
             let style = if e.is_dir() || here || goes { BOLD } else { PLAIN };
             let (x, _) = buf.set_stringn(place.x + 1, y, format!("{name}{slash}"), room + 1, style);
-            self.remark(buf, place, x + 2, i);
+            let x = self.was_in(buf, (x + 2, folders), y, place.right(), i, true);
+            self.remark(buf, place, x, i);
             if here {
                 // The selection is dark on every terminal, so its text has to be light. It ends
                 // where the block starts, because this shade says "stays" there.
@@ -249,19 +260,16 @@ impl App {
     }
 
     /// The question of the other view, with the names on blocks. Everything it has to say is
-    /// here too, and `yes` counts only while all of that is on the screen.
-    fn simple_question(&self, buf: &mut Buffer, area: Rect, (victims, each): (&[Victim], &[Share]), sum: &Together, yes: bool, rest: &Rest) {
-        let from = self.tree.dir_path(self.names_from(victims));
-        let name = |v: &Victim| {
-            let slash = if self.tree.entry(v.item).is_dir() { "/" } else { "" };
-            format!("{}{slash}", text::name(v.path.strip_prefix(&from).unwrap_or(&v.path).as_os_str()))
-        };
+    /// here too, and an answer counts only while all of that is on the screen.
+    fn simple_question(&self, buf: &mut Buffer, area: Rect, (victims, each): (&[Victim], &[Share]), sum: &Together, choice: Chosen, rest: &Rest) {
+        let from = self.names_from(victims);
+        let name = |v: &Victim| self.asked_name(v, from);
         // Names matter more than what each of them frees.
         let (frees_width, block_at) = if area.width >= 52 { columns(area.width) } else { (0, 14) };
         let place = Rect { x: area.x + block_at, width: area.width.saturating_sub(block_at + 1), height: 1, ..area };
         let room = place.width.saturating_sub(2).max(1) as usize;
         let columns = area.width.saturating_sub(2);
-        let end = self.answer(sum, rest, yes, columns as usize);
+        let end = self.answer(sum, rest, choice, columns as usize);
         let folder = self.long_path(columns).map_or(Vec::new(), |path| [text::wrap(&path, columns.max(1) as usize), vec![String::new()]].concat());
         // The title and a free line, the folder and one more if the first line has no room for it,
         // the names, a free line, and what comes of it.
@@ -282,6 +290,7 @@ impl App {
         // The names of the columns are on the free line, or have lines of their own.
         let head = if taken + 2 <= free { 2 } else { 0 };
         let title = match victims {
+            _ if self.shelf.is_some() => self.asked_in_trash(victims).unwrap_or_default(),
             [one] if text::width(&name(one)) + 21 <= area.width as usize => format!("Delete {}?", name(one)),
             [_] => "Delete 1 item?".into(),
             _ => format!("Delete {} items?", text::exact(victims.len() as u64)),
@@ -329,31 +338,37 @@ impl App {
         if self.dialog.is_some() || !self.goes.is_empty() {
             return;
         }
-        let errors = self.tree.dirs[self.dir as usize].totals.errors as u64;
+        let errors = self.totals_of(self.dir).errors as u64;
         let (said, style) = match &self.message {
-            Some(m) => (m.clone(), BOLD),
-            None if !self.marks.is_empty() => (format!("{} marked, frees {}", text::count(self.marks.len() as u64), back(self.marked.frees, self.marked.maybe)), PLAIN),
+            Some(m) => (self.said(m, area.width as usize), BOLD),
+            None if !self.marks.is_empty() && !self.moves => (format!("{} marked, frees {}", text::count(self.marks.len() as u64), back(self.marked.frees, self.marked.maybe)), PLAIN),
             None if errors > 0 => (format!("{} unreadable", text::count(errors)), SOFT),
+            None if self.shelf.is_some() => (self.place().unwrap_or_default(), SOFT),
             None => (String::new(), SOFT),
         };
-        let (end, _) = buf.set_stringn(area.x, y, said, area.width as usize, style);
-        let place = format!("{} of {}   ", text::exact(self.cursor as u64 + 1), text::exact((self.rows.len() + self.more) as u64));
-        let place = if self.rows.len() > self.page { &place } else { "" };
+        let (end, _) = buf.set_stringn(area.x, y, &said, area.width as usize, style);
+        let place = self.place().map_or(String::new(), |place| place + "   ");
         let clear = if self.flat || !self.filter.is_empty() { "Esc clear   " } else { "" };
-        let keys = [format!("{place}{clear}? help"), format!("{clear}? help"), clear.trim_end().into()];
+        let undo = if self.said_undo() { "z undo   " } else { "" };
+        let trash = if undo.is_empty() { "" } else { "z undo  T trash   " };
+        let mut keys = vec![format!("{place}{trash}{clear}? help"), format!("{trash}{clear}? help"), format!("{undo}{clear}? help"), format!("{undo}{clear}").trim_end().into()];
+        if self.shelf.is_some() {
+            let is_said = self.place().is_some_and(|place| place == said);
+            keys = shelf::keys(self, self.place().filter(|_| !is_said));
+        }
         let fits = |keys: &&String| end + 3 + width(keys) <= area.right();
         right(buf, area, y, end + 2, keys.iter().find(fits).map_or("", |keys| keys), SOFT);
     }
 }
 
-fn help(buf: &mut Buffer, area: Rect, top: usize) {
+fn help(buf: &mut Buffer, area: Rect, top: usize, trash: bool) {
     let line = |key: Vec<Span<'static>>, what: &'static str| {
         let pad = 11_usize.saturating_sub(key.iter().map(|part| text::width(&part.content)).sum());
         Line::from_iter(key.into_iter().chain([Span::raw(" ".repeat(pad)), Span::raw(what)]))
     };
-    let keys = KEYS.iter().map(|(key, what)| line(vec![Span::styled(*key, BOLD)], what));
+    let keys = keys(trash).iter().map(|(key, what)| line(vec![Span::styled(*key, BOLD)], what));
     let signs = SIGNS.iter().map(|(parts, what)| line(parts.iter().map(|(s, style)| Span::styled(*s, *style)).collect(), what));
     let lines = keys.chain([Line::default(), Line::styled("Signs", BOLD)]).chain(signs).skip(top).collect();
-    let corner = if help_length() + 2 > area.height as usize { "↑ ↓ scroll  Esc close" } else { "Esc close" };
+    let corner = if help_length(trash) + 2 > area.height as usize { "↑ ↓ scroll  Esc close" } else { "Esc close" };
     window(buf, area, "Keys", corner, Color::Reset, lines);
 }

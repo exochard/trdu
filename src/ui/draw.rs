@@ -14,13 +14,13 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Widget};
 
-use super::{App, Dialog, Graph, Rest, Sort, simple};
+use super::{App, Choice, Dialog, Graph, Rest, Sort, shelf, simple};
 use crate::delete::Victim;
 use crate::text;
-use crate::tree::{Entry, Item, ROOT, Together, flag};
+use crate::tree::{Entry, Item, ROOT, Together, Totals, Tree, flag};
 
 pub(super) type Keys = &'static [(&'static str, &'static str)];
-pub(crate) const HELP: [(&str, Keys); 5] = [
+const HELP: [(&str, Keys); 5] = [
     (
         "Browse",
         &[
@@ -52,7 +52,9 @@ pub(crate) const HELP: [(&str, Keys); 5] = [
             ("", ""),
             ("Space", "mark"),
             ("*", "mark all"),
-            ("d", "delete marked, or this one"),
+            ("d", "trash or delete marked, or this one"),
+            ("z", "undo a move to the trash"),
+            ("T", "open the trash"),
         ],
     ),
     (
@@ -72,11 +74,22 @@ pub(crate) const HELP: [(&str, Keys); 5] = [
             ("q", "quit"),
         ],
     ),
+    SIGNS,
     (
+        "About",
+        &[
+            ("trdu", concat!("True Disk Usage ", env!("CARGO_PKG_VERSION"))),
+            ("", ""),
+            ("ncdu", "by Yorhel, dev.yorhel.nl/ncdu"),
+            ("", "The keys and the rules for deleting are ncdu's."),
+        ],
+    ),
+];
+const SIGNS: (&str, Keys) = (
         "Signs",
         &[
             ("yellow", "the way here"),
-            ("red", "marked, or about to be deleted"),
+            ("red", "marked, or about to go"),
             ("dark", "stays, shared with other files"),
             ("both", "stays, on the way here"),
             ("≤  ≥", "at most, at least"),
@@ -88,17 +101,23 @@ pub(crate) const HELP: [(&str, Keys); 5] = [
             (">", "other mount, not counted"),
             ("!  .", "unreadable, unreadable inside"),
         ],
-    ),
-    (
-        "About",
-        &[
-            ("trdu", concat!("True Disk Usage ", env!("CARGO_PKG_VERSION"))),
-            ("", ""),
-            ("ncdu", "by Yorhel, dev.yorhel.nl/ncdu"),
-            ("", "The keys and the rules for deleting are ncdu's."),
-        ],
-    ),
+);
+pub(super) const TRASH_KEYS: Keys = &[
+    ("↑  ↓", "move"),
+    ("Space", "mark"),
+    ("*", "mark all"),
+    ("z", "put back marked, or this one"),
+    ("d", "delete marked, or this one"),
+    ("e", "empty the trash"),
+    ("r", "scan again"),
+    ("v", "other view"),
+    ("Esc", "back"),
 ];
+
+/// The help pages of the advanced view.
+pub(super) fn help_of(trash: bool) -> &'static [(&'static str, Keys)] {
+    if trash { &[("Trash", TRASH_KEYS), SIGNS] } else { &HELP }
+}
 
 /// Text that steps back but still has to be read.
 pub(super) const SOFT: Style = Style::new().fg(Color::Indexed(245));
@@ -148,6 +167,9 @@ pub(super) fn right(buf: &mut Buffer, area: Rect, y: u16, from: u16, text: &str,
     }
 }
 
+/// The answer that is chosen, and whether there is a trash (`Dialog::Confirm`).
+pub(super) type Chosen<'a> = (Choice, &'a Option<Result<Together, String>>);
+
 /// How the screen is divided.
 struct Parts {
     /// Strips to show, as positions in `App::levels`. `None` is the whole disk.
@@ -174,8 +196,8 @@ impl App {
         self.top = self.top.clamp((self.cursor + 1).saturating_sub(self.page), self.cursor);
         if let Some(Dialog::Help { page, top }) = &mut self.dialog {
             let (lines, room) = match self.simple {
-                true => (simple::help_length(), simple::window_in(frame.area()).height.saturating_sub(2)),
-                false => (HELP[*page].1.len(), list.height),
+                true => (simple::help_length(self.shelf.is_some()), simple::window_in(frame.area()).height.saturating_sub(2)),
+                false => (help_of(self.shelf.is_some())[*page].1.len(), list.height),
             };
             *top = (*top).min(lines.saturating_sub(room as usize));
         }
@@ -266,11 +288,12 @@ impl App {
     /// Name and size of a folder on the way here. `whole` writes its path from the root.
     fn title(&self, buf: &mut Buffer, area: Rect, y: u16, n: usize, whole: bool) {
         let level = &self.levels[n];
-        let t = &self.tree.dirs[level.dir as usize].totals;
+        let t = self.totals_of(level.dir);
         let size = if self.apparent { text::size(t.apparent) } else { text::disk(t.disk, t.at_most) };
         let note = if n + 1 == self.levels.len() { self.note() } else { String::new() };
         let room = (area.width as usize).saturating_sub(text::width(&size) + text::width(&note) + 4);
         let name = match n {
+            _ if self.shelf.is_some() => "Trash".into(),
             0 => text::name(self.tree.root.as_os_str()),
             _ if whole => text::name(self.tree.dir_path(level.dir).as_os_str()),
             _ => self.tree.item_of(level.dir).map_or(String::new(), |i| text::name(self.tree.name(i))),
@@ -278,6 +301,15 @@ impl App {
         let (x, _) = buf.set_stringn(area.x, y, text::keep_end(&name, room), room, BOLD);
         buf.set_stringn(x + 2, y, size, (area.right().saturating_sub(x + 2)) as usize, SOFT);
         right(buf, area, y, x + 12, &note, PLAIN);
+    }
+
+    /// All that is in a folder, or in the trash.
+    pub(super) fn totals_of(&self, dir: u32) -> Totals {
+        let Some(shelf) = &self.shelf else { return self.tree.dirs[dir as usize].totals };
+        let sum = |of: fn(&Tree, Item) -> u64| self.rows.iter().map(|i| of(&self.tree, *i)).sum::<u64>();
+        let at_most = sum(|tree, i| tree.at_most(i)).min(shelf.sum.disk);
+        let errors = |i: &Item| self.tree.dirs.get(self.tree.entry(*i).dir as usize).map_or(0, |d| d.totals.errors);
+        Totals { disk: shelf.sum.disk, frees: shelf.sum.frees, maybe: shelf.sum.maybe, at_most, apparent: sum(|tree, i| tree.apparent(tree.entry(i))), items: shelf.items as u32, errors: self.rows.iter().map(errors).sum(), ..Totals::default() }
     }
 
     /// What the list is narrowed or widened to.
@@ -294,12 +326,15 @@ impl App {
     fn disk(&self, buf: &mut Buffer, area: Rect, y: u16) {
         let Some(space) = self.space else { return };
         let (free, style) = self.free_after();
-        let device = self.tree.mount(ROOT).map_or("", |m| m.source.rsplit('/').next().unwrap_or_default());
+        let device = self.tree.mount(self.space_of()).map_or("", |m| m.source.rsplit('/').next().unwrap_or_default());
         let (x, _) = buf.set_stringn(area.x, y, device, area.width as usize / 2, BOLD);
         buf.set_string(x + 2, y, text::size(space.size), SOFT);
         right(buf, area, y, x + 12, &free, style);
 
-        let name = text::name(self.tree.root.file_name().unwrap_or(self.tree.root.as_os_str()));
+        let name = match &self.shelf {
+            Some(_) => "Trash".into(),
+            None => text::name(self.tree.root.file_name().unwrap_or(self.tree.root.as_os_str())),
+        };
         // All three stay visible with their names, however little one of them is.
         let part = |name: String, size: u64, colors| {
             let columns = width(&name).min(area.width / 4).max(5) + 4;
@@ -307,8 +342,8 @@ impl App {
             Part { name: name.into(), size: size.max(least), stays: 0, colors }
         };
         let blocks = [
-            part("other".into(), space.used.saturating_sub(self.here), REST),
-            part(name, self.here, HERE),
+            part("other".into(), space.used.saturating_sub(self.here.1), REST),
+            part(name, self.here.1, HERE),
             part("free".into(), space.free + space.reserved, [SOFT; 2]),
         ];
         self.strip(buf, Rect { y: y + 1, height: 1, ..area }, &blocks);
@@ -322,6 +357,9 @@ impl App {
         let same = |i: &Item| disk(on(i)) == disk(self.space_of());
         // What goes on another disk makes no space on this one.
         let (sum, counts) = match &self.dialog {
+            // A move makes none at all.
+            Some(Dialog::Confirm { choice: Choice::Trash, .. }) => (Together::default(), false),
+            None if self.moves => (Together::default(), false),
             Some(Dialog::Confirm { sum, victims, .. }) => (*sum, victims.iter().all(|v| same(&v.item))),
             _ => (self.marked, self.marks.iter().all(same)),
         };
@@ -337,6 +375,7 @@ impl App {
         let level = &self.levels[n];
         let here = match self.levels.get(n + 1) {
             Some(next) => self.tree.item_of(next.dir),
+            None if self.shelf.is_some() => self.selected(),
             None => self.selected().map(|i| self.tree.child_holding(level.dir, i)),
         };
         let goes: HashSet<Item> = match &self.dialog {
@@ -348,7 +387,12 @@ impl App {
             _ if Some(i) == here => HERE,
             _ => REST,
         };
-        level.blocks.iter().map(|b| Part { name: text::name(self.tree.name(b.item)).into(), size: b.size, stays: b.stays, colors: colors(b.item) }).collect()
+        level.blocks.iter().map(|b| Part { name: self.name_of(b.item).into(), size: b.size, stays: b.stays, colors: colors(b.item) }).collect()
+    }
+
+    /// Its name alone. In the trash it is the one it had.
+    pub(super) fn name_of(&self, i: Item) -> String {
+        self.shelf.as_ref().map_or_else(|| text::name(self.tree.name(i)), |shelf| shelf.name(&self.tree, i).0)
     }
 
     /// Blocks side by side, as wide as their part of the sum, one free column between them.
@@ -411,7 +455,7 @@ impl App {
             head(c.items, 7, "Items", Sort::Items);
         }
         if c.date > 0 {
-            head(c.date, 10, "Modified", Sort::Date);
+            head(c.date, 10, if self.shelf.is_some() { "Deleted" } else { "Modified" }, Sort::Date);
         }
         if self.sort == Sort::Name {
             head(c.name, 6, "Name", Sort::Name);
@@ -434,7 +478,9 @@ impl App {
         // The bar takes what the numbers leave.
         let frees = fits(left, self.show_frees && !self.apparent, 12);
         let percent = fits(left, matches!(self.graph, Graph::Percent | Graph::Both), 6);
-        let items = fits(left, self.show_items && !self.flat, 7);
+        // In the trash, the folders matter more.
+        let room = self.shelf.is_none() || *left >= 30;
+        let items = fits(left, self.show_items && !self.flat && room, 7);
         let date = fits(left, self.show_date, 10);
         let most = if *left >= 10 { (width / 6).clamp(8, 24).min(*left - 3) + 2 } else { 0 };
         let bar = fits(left, matches!(self.graph, Graph::Bar | Graph::Both), most);
@@ -455,9 +501,10 @@ impl App {
             buf.set_string(area.x + 3, area.y, text, SOFT);
             return;
         }
-        let c = self.columns(area.width);
+        let mut c = self.columns(area.width);
+        c.folder = self.folders_at(area.x + c.name, area.right());
         let largest = self.rows.iter().map(|r| self.size(self.tree.entry(*r))).max().unwrap_or(0).max(1);
-        let here = &self.tree.dirs[self.dir as usize].totals;
+        let here = self.totals_of(self.dir);
         let whole = if self.apparent { here.apparent } else { here.disk }.max(1);
         let visible: Vec<(usize, Item)> = self.rows.iter().copied().enumerate().skip(self.top).take(area.height as usize).collect();
         let paths = if self.flat {
@@ -511,7 +558,8 @@ impl App {
             buf.set_string(area.x + c.items, y, format!("{:>7}", text::count(self.item_count(e))), SOFT);
         }
         if c.date > 0 {
-            buf.set_string(area.x + c.date, y, text::date(e.mtime), SOFT);
+            let date = self.shelf.as_ref().map_or_else(|| text::date(e.mtime), |shelf| shelf.deleted(i).chars().take(10).collect());
+            buf.set_string(area.x + c.date, y, date, SOFT);
         }
 
         let x = area.x + c.name;
@@ -529,8 +577,37 @@ impl App {
             buf.set_stringn(x, y, format!("{name}{slash}"), (area.right() - x) as usize, style);
         } else {
             let slash = if e.is_dir() { "/" } else { "" };
-            buf.set_stringn(x, y, format!("{}{slash}", text::name(self.tree.name(i))), room, style);
+            let (x, _) = buf.set_stringn(x, y, format!("{}{slash}", self.name_of(i)), room, style);
+            self.was_in(buf, (x + 2, c.folder), y, area.right() - 1, i, c.date == 0);
         }
+    }
+
+    /// Where the folders start in the trash, so that they are below each other. A long name goes on
+    /// beyond that.
+    pub(super) fn folders_at(&self, names: u16, right: u16) -> u16 {
+        let rows = self.rows.iter().skip(self.top).take(self.page.max(1)).filter(|_| self.shelf.is_some());
+        let widest = rows.map(|i| width(&self.name_of(*i)) + self.tree.entry(*i).is_dir() as u16).max().unwrap_or(0);
+        names + widest.min(right.saturating_sub(names) / 2) + 2
+    }
+
+    /// In the trash, the folder that an item was in, if there is room for it: at the second place, or
+    /// right after the name. `day` as for `Shelf::when`. Returns where the line goes on.
+    pub(super) fn was_in(&self, buf: &mut Buffer, (after, below): (u16, u16), y: u16, right: u16, i: Item, day: bool) -> u16 {
+        let Some(shelf) = &self.shelf else { return after };
+        let x = if right.saturating_sub(below) >= 16 { below.max(after) } else { after };
+        let room = right.saturating_sub(x) as usize;
+        let (folder, when) = (shelf.name(&self.tree, i).1, shelf.when(i, day));
+        // Where one of the two has to go it is the folder: the date is there because it is the same.
+        let left = room.saturating_sub(text::width(&when));
+        let short = text::keep_ends(&folder, left);
+        let said = match when.trim_start() {
+            // Less than that says nothing, and neither does a part of a name.
+            _ if left >= 8 && (short == folder || short.starts_with('/') || short.starts_with("…/")) => short + &when,
+            time if room >= time.len() => time.to_owned(),
+            time if day && room >= 10 => time[..10].to_owned(),
+            _ => return x,
+        };
+        buf.set_stringn(x, y, said, room, SOFT).0 + 2
     }
 
     /// Three shades: a delete frees it, may free it, does not free it.
@@ -595,20 +672,57 @@ impl App {
         if self.typing {
             return self.typed(buf, area, y);
         }
-        let t = &self.tree.dirs[self.dir as usize].totals;
+        let t = self.totals_of(self.dir);
         let size = if self.apparent { format!("Apparent size {}", text::size(t.apparent)) } else { format!("On disk {}", text::disk(t.disk, t.at_most)) };
         // Said only where it is another number than the one before it.
         let frees = text::frees(t.frees, t.maybe);
-        let more = if self.apparent || size.ends_with(&format!(" {frees}")) { String::new() } else { format!("   Frees {frees}") };
-        let bad = if t.errors > 0 { format!("   {} unreadable", text::count(t.errors as u64)) } else { String::new() };
+        let more = (!self.apparent && !size.ends_with(&format!(" {frees}"))).then(|| format!("Frees {frees}"));
+        let bad = (t.errors > 0).then(|| format!("{} unreadable", text::count(t.errors as u64)));
+        let place = self.place().filter(|_| self.shelf.is_some());
+        let mut totals: Vec<String> = [place.clone(), Some(size), more, Some(text::items(t.items as u64))].into_iter().flatten().collect();
+        // Only whole ones. The size of the trash is in the line above the list too.
+        let keys = if self.shelf.is_some() && self.dialog.is_none() { width(shelf::keys_of(self)[0]) + 3 } else { 0 };
+        let joined = |totals: &[String]| totals.iter().chain(&bad).map(String::as_str).collect::<Vec<_>>().join("   ");
+        while !totals.is_empty() && width(&joined(&totals)) + keys > area.width {
+            totals.pop();
+        }
         // What was just done or marked matters more than the totals.
         let (said, style) = match &self.message {
-            Some(m) => (m.clone(), BOLD),
-            None if !self.marks.is_empty() => (format!("{} marked, frees {}", text::count(self.marks.len() as u64), text::frees(self.marked.frees, self.marked.maybe)), PLAIN),
-            None => (format!("{size}{more}   {}{bad}", text::items(t.items as u64)), SOFT),
+            Some(m) => (self.said(m, area.width as usize), BOLD),
+            None if !self.marks.is_empty() && !self.moves => (format!("{} marked, frees {}", text::count(self.marks.len() as u64), text::frees(self.marked.frees, self.marked.maybe)), PLAIN),
+            None if totals.is_empty() && bad.is_none() => (self.place().unwrap_or_default(), SOFT),
+            None => (joined(&totals), SOFT),
         };
         let (end, _) = buf.set_stringn(area.x, y, said, area.width as usize, style);
-        right(buf, area, y, end + 2, "trdu  ? help", SOFT);
+        let all = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect();
+        let keys: Vec<String> = match () {
+            // While something is asked, they are not for the list.
+            _ if self.shelf.is_some() && self.dialog.is_some() => Vec::new(),
+            _ if self.shelf.is_some() => shelf::keys(self, place.filter(|_| self.message.is_some() || !self.marks.is_empty())),
+            _ if self.said_undo() => all(&["z undo  T trash   trdu  ? help", "z undo  T trash   ? help", "z undo   ? help", "z undo"]),
+            _ => all(&["trdu  ? help", "? help"]),
+        };
+        let fits = |keys: &&String| end + 3 + width(keys) <= area.right();
+        right(buf, area, y, end + 2, keys.iter().find(fits).map_or("", |keys| keys), SOFT);
+    }
+
+    /// The message as far as there is room for it, and for the key that undoes what it is about.
+    pub(super) fn said(&self, message: &str, room: usize) -> String {
+        match &self.just_moved {
+            Some(short) if text::width(message) + "   z undo  T trash   ? help".len() > room => text::keep_both(short, room.saturating_sub(9)),
+            _ => text::keep_both(message, room),
+        }
+    }
+
+    /// `3 of 12`, if not all of the list is on the screen.
+    pub(super) fn place(&self) -> Option<String> {
+        let all = self.rows.len() + self.more;
+        (self.rows.len() > self.page).then(|| format!("{} of {}", text::exact(self.cursor as u64 + 1), text::exact(all as u64)))
+    }
+
+    /// Is the message about something `z` would undo?
+    pub(super) fn said_undo(&self) -> bool {
+        self.just_moved.is_some() && self.message.is_some()
     }
 
     /// The last line while a filter is typed.
@@ -624,7 +738,8 @@ impl App {
         let label = |name: &str, value: String| Line::from(vec![Span::styled(format!("{name:<13}  "), SOFT), Span::raw(value)]);
         match self.dialog.as_ref() {
             Some(Dialog::Help { page, top }) => {
-                let (title, keys) = HELP[*page];
+                let pages = help_of(self.shelf.is_some());
+                let (title, keys) = pages[*page];
                 let line = |(k, what): &(&str, &str)| {
                     let (key, style) = match *k {
                         "yellow" => ("     ", HERE[0]),
@@ -637,10 +752,10 @@ impl App {
                     Line::from(vec![Span::styled(key.to_owned(), style), Span::raw(format!("{pad}  {what}"))])
                 };
                 // Every page is as tall as the tallest, so the window stays in place.
-                let tallest = HELP.iter().map(|(_, k)| k.len()).max().unwrap_or(0);
+                let tallest = pages.iter().map(|(_, k)| k.len()).max().unwrap_or(0);
                 let blank = std::iter::repeat_n(&("", ""), tallest - keys.len());
                 let scroll = if keys.len() + 2 > area.height as usize { "j k scroll  " } else { "" };
-                let corner = format!("{}/{}  h l page  {scroll}Esc close", page + 1, HELP.len());
+                let corner = format!("{}/{}  h l page  {scroll}Esc close", page + 1, pages.len());
                 window(buf, area, title, &corner, Color::Reset, keys.iter().chain(blank).skip(*top).map(line).collect());
             }
             Some(Dialog::Info) => {
@@ -672,18 +787,29 @@ impl App {
                 let title = mount.map_or(String::new(), |m| format!("{}  {}", m.source, m.fstype));
                 window(buf, area, &title, "Esc close", Color::Reset, lines);
             }
-            Some(Dialog::Confirm { victims, sum, yes, rest, .. }) => self.question(buf, area, victims, sum, *yes, rest),
-            Some(Dialog::Kept { out, done }) => {
+            Some(Dialog::Confirm { victims, sum, choice, trash, rest, .. }) => self.question(buf, area, victims, sum, (*choice, trash), rest),
+            Some(Dialog::Kept { title, out, done }) => {
                 let shown = (area.height as usize).saturating_sub(5).clamp(1, 12);
-                let mut lines: Vec<Line> = out.kept.iter().take(shown).map(|(path, why)| {
-                    let path = text::keep_ends(&text::name(path.as_os_str()), 40);
-                    Line::from(vec![Span::raw(path), Span::styled(format!("  {why}"), Style::new().fg(Color::Red))])
-                }).collect();
-                if out.kept_count > lines.len() as u64 {
-                    lines.push(Line::raw(format!("and {} more", text::exact(out.kept_count - lines.len() as u64))));
+                let room = (area.width as usize).saturating_sub(2);
+                let (mut lines, mut listed) = (Vec::new(), 0);
+                for (path, why) in &out.kept {
+                    let (path, why) = (text::name(path.as_os_str()), Span::styled(format!("  {why}"), Style::new().fg(Color::Red)));
+                    // The reason gets a line of its own if the path needs all of the first one.
+                    let apart = text::width(&path) + text::width(&why.content) > room;
+                    if listed > 0 && lines.len() + 1 + apart as usize > shown {
+                        break;
+                    }
+                    listed += 1;
+                    if apart {
+                        lines.extend([Line::raw(text::keep_ends(&path, room)), Line::from(why)]);
+                    } else {
+                        lines.push(Line::from(vec![Span::raw(path), why]));
+                    }
+                }
+                if out.kept_count > listed {
+                    lines.push(Line::raw(format!("and {} more", text::exact(out.kept_count - listed))));
                 }
                 // Without a result nothing was tried yet.
-                let title = if done.is_empty() { "Cannot delete" } else { "Not deleted" };
                 let rest = match self.marks.len() as u64 {
                     0 => "Nothing deleted".into(),
                     n => format!("Nothing deleted, {} still marked", text::exact(n)),
@@ -696,16 +822,31 @@ impl App {
         }
     }
 
-    /// Asks before a delete. `yes` counts only while every line of this is on the screen.
-    fn question(&self, buf: &mut Buffer, area: Rect, victims: &[Victim], sum: &Together, yes: bool, rest: &Rest) {
-        let paths: Vec<String> = victims.iter().map(|v| {
-            let slash = if self.tree.entry(v.item).is_dir() { "/" } else { "" };
-            format!("{}{slash}", text::name(v.path.as_os_str()))
-        }).collect();
+    /// An item in a question, named from the folder `from`.
+    pub(super) fn asked_name(&self, v: &Victim, from: u32) -> String {
+        let slash = if self.tree.entry(v.item).is_dir() { "/" } else { "" };
+        let when = self.shelf.as_ref().map_or(String::new(), |shelf| shelf.when(v.item, true));
+        format!("{}{slash}{when}", self.path_from(from, v.item))
+    }
+
+    /// What is asked about things in the trash.
+    pub(super) fn asked_in_trash(&self, victims: &[Victim]) -> Option<String> {
+        self.shelf.as_ref()?;
+        let slash = |i: Item| if self.tree.entry(i).is_dir() { "/" } else { "" };
+        Some(match victims {
+            [one] => format!("Delete {}{} from the trash?", text::keep_both(&self.name_of(one.item), 30), slash(one.item)),
+            all if all.len() == self.rows.len() => format!("Empty the trash, {} items?", text::exact(all.len() as u64)),
+            some => format!("Delete {} items from the trash?", text::exact(some.len() as u64)),
+        })
+    }
+
+    /// Asks before a delete. An answer counts only while every line of this is on the screen.
+    fn question(&self, buf: &mut Buffer, area: Rect, victims: &[Victim], sum: &Together, choice: Chosen, rest: &Rest) {
+        let paths: Vec<String> = victims.iter().map(|v| self.asked_name(v, ROOT)).collect();
         let longest = paths.iter().take(8).map(|p| width(p)).max().unwrap_or(0);
         let columns = (longest + 16).clamp(64, 110).min(area.width);
         let room = columns.saturating_sub(4) as usize;
-        let answer = self.answer(sum, rest, yes, room);
+        let answer = self.answer(sum, rest, choice, room);
         // What has to be there: the names, the sizes, the buttons and the frame.
         // Frees, a free line and the buttons are in every answer.
         let extra = answer.len() - 3;
@@ -716,7 +857,7 @@ impl App {
         let spare = (area.height as usize).saturating_sub(taken + (victims.len() > shown) as usize + extra + 4);
 
         let mut lines = Vec::new();
-        if spare >= 3 {
+        if spare >= 3 && self.shelf.is_none() {
             lines.push(Line::styled(text::keep_end(&text::name(self.tree.root.as_os_str()), room), SOFT));
         }
         for (v, name) in victims.iter().zip(&names).take(shown) {
@@ -736,18 +877,31 @@ impl App {
             window(buf, area, "Delete", "Esc", Color::Red, vec![Line::raw("Window too small")]);
             return;
         }
-        let title = match &paths[..] {
+        let title = self.asked_in_trash(victims).unwrap_or_else(|| match &paths[..] {
             [one] => format!("Delete {}?", text::keep_ends(one, room.saturating_sub(24))),
             _ => format!("Delete {} items?", text::exact(victims.len() as u64)),
-        };
+        });
         self.asked.set(true);
         window(buf, area, &title, "Esc cancel", Color::Red, lines);
     }
 
-    /// The end of the question, the same in both views: what comes back, what does not and why,
-    /// a free line, and the buttons.
-    pub(super) fn answer(&self, sum: &Together, rest: &Rest, yes: bool, room: usize) -> Vec<Line<'static>> {
-        let mut lines = vec![Line::from(vec![Span::styled("Frees  ", SOFT), Span::styled(back(sum.frees, sum.maybe), BOLD)])];
+    /// The end of the question, the same in both views: what comes back, at once and from the trash,
+    /// what does not and why, a free line, and the buttons.
+    pub(super) fn answer(&self, sum: &Together, rest: &Rest, (choice, trash): Chosen, room: usize) -> Vec<Line<'static>> {
+        // The value of the chosen answer stands out.
+        let (now, later) = if choice == Choice::Trash { (PLAIN, BOLD) } else { (BOLD, PLAIN) };
+        let mut lines = vec![Line::from(vec![Span::styled("Frees  ", SOFT), Span::styled(back(sum.frees, sum.maybe), now)])];
+        if let Some(trash) = trash {
+            let said = match trash {
+                Ok(later) => {
+                    let said = format!("0 B, {} when emptied", back(later.frees, later.maybe));
+                    // The end of it matters most.
+                    if text::width(&said) + 7 <= room { said } else { format!("0 B, ≤ {} when emptied", text::size(later.frees + later.maybe)) }
+                }
+                Err(why) => text::keep_both(&format!("none, {why}"), room.saturating_sub(7)),
+            };
+            lines.push(Line::from(vec![Span::styled("Trash  ", SOFT), Span::styled(said, later)]));
+        }
         for (label, by, (size, name)) in [("Stays  ", ", shared with ", &rest.shared), ("Open   ", ", ", &rest.open), ("Locked ", ", ", &rest.locked)] {
             if *size > 0 {
                 let name = if name.is_empty() { String::new() } else { format!("{by}{}", text::keep_ends(name, room.saturating_sub(30))) };
@@ -756,9 +910,24 @@ impl App {
         }
         let on = Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD);
         let danger = BOLD.fg(Color::White).bg(Color::Red);
-        let (no, go) = if yes { (Style::new(), danger) } else { (on, Style::new()) };
+        let mut buttons = Vec::new();
+        for c in Choice::all(trash) {
+            let (name, style) = match c {
+                Choice::No => ("  no  ", on),
+                Choice::Trash => ("  trash  ", on),
+                Choice::Delete => ("  delete  ", danger),
+            };
+            let style = match (*c == choice, c.is_there(trash)) {
+                (true, true) => style,
+                (true, false) => SOFT.add_modifier(Modifier::REVERSED),
+                (false, true) => Style::new(),
+                (false, false) => SOFT,
+            };
+            buttons.extend([Span::styled(name, style), Span::raw("   ")]);
+        }
+        buttons.pop();
         lines.push(Line::default());
-        lines.push(Line::from(vec![Span::styled("  no  ", no), Span::raw("   "), Span::styled("  yes  ", go)]));
+        lines.push(Line::from(buttons));
         lines
     }
 
@@ -777,11 +946,14 @@ impl App {
             _ => "file".into(),
         };
         let mut lines = vec![
-            label("Name", text::name(self.tree.name(i))),
-            label("Location", text::keep_end(&text::name(path.as_os_str()), 54)),
+            label("Name", self.name_of(i)),
+            label("Location", text::keep_end(&self.shelf.as_ref().map_or_else(|| text::name(path.as_os_str()), |shelf| shelf.name(&self.tree, i).1), 54)),
             label("Type", kind),
             label("Modified", text::date(e.mtime)),
         ];
+        if let Some(shelf) = &self.shelf {
+            lines.push(label("Deleted", shelf.deleted(i).replace('T', " ")));
+        }
         if e.is_dir() {
             lines.push(label("Items", text::exact(self.item_count(e))));
         }
@@ -837,4 +1009,5 @@ struct Columns {
     items: u16,
     date: u16,
     name: u16,
+    folder: u16,
 }

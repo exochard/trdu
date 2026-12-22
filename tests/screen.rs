@@ -5,15 +5,17 @@ mod common;
 use std::collections::HashSet;
 use std::fs;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier};
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use trdu::delete::{Answer, Base, Outcome, Victim};
 use trdu::look::{self, Seen};
 use trdu::scan::{Options, Progress, scan};
+use trdu::trash::{self, Bins};
 use trdu::ui::{Action, App};
 
 struct Screen {
@@ -25,6 +27,7 @@ struct Screen {
 impl Drop for Screen {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
+        let _ = fs::remove_dir_all(self.root.with_extension("data"));
     }
 }
 
@@ -39,10 +42,12 @@ impl Screen {
             fs::File::open(&path).unwrap().sync_all().unwrap();
         }
         let tree = scan(&root, &Options { threads: 4, ..Options::default() }, &Progress::default()).unwrap();
-        Self { app: App::new(tree, read_only), root, size: (100, 24) }
+        let mut app = App::new(tree, read_only);
+        app.bins = Bins::new(Some(root.with_extension("data")));
+        Self { app, root, size: (100, 24) }
     }
     fn press(&mut self, keys: &str) -> Action {
-        keys.chars().map(|c| self.key(match c { '\n' => KeyCode::Enter, '\x1b' => KeyCode::Esc, c => KeyCode::Char(c) })).last().unwrap()
+        keys.chars().map(|c| self.key(match c { '\n' => KeyCode::Enter, '\x1b' => KeyCode::Esc, '\t' => KeyCode::Tab, c => KeyCode::Char(c) })).last().unwrap()
     }
     /// The screen is drawn before every key, as in the program.
     fn key(&mut self, k: KeyCode) -> Action {
@@ -61,11 +66,12 @@ impl Screen {
             other => other,
         }
     }
-    /// What the program does after `yes`.
+    /// What the program does after `delete`.
     fn delete(&mut self, victims: &[Victim]) {
         let out = Base::new(&self.app.tree).remove(&self.app.tree, victims, &Default::default(), &mut |_, _| Answer::Skip);
         let seen = look::after_change(&self.app.tree, &out.gone, &[], 4);
-        self.app.deleted(victims, out, seen, 0);
+        self.app.changed(&out.gone, Vec::new(), seen);
+        self.app.deleted(victims, out, 0);
     }
     fn show(&mut self, width: u16, height: u16) -> String {
         self.size = (width, height);
@@ -77,7 +83,7 @@ impl Screen {
     fn answer(&mut self) -> Vec<String> {
         let text = self.show(100, 40);
         let lines = text.lines().map(|l| l.trim_matches('"').trim().to_owned());
-        lines.filter(|l| ["Frees  ", "Stays  ", "Open   ", "Locked ", "no"].iter().any(|w| l.starts_with(w))).collect()
+        lines.filter(|l| ["Frees  ", "Trash  ", "Stays  ", "Open   ", "Locked ", "no"].iter().any(|w| l.starts_with(w))).collect()
     }
     /// Names listed, in order: what comes after the date.
     fn names(&mut self) -> Vec<String> {
@@ -120,7 +126,7 @@ fn what_goes_is_red() {
     assert_eq!(ground(&mut s, "big"), yellow);
     s.press("d");
     assert_eq!(ground(&mut s, "big"), red);
-    let Action::Delete(victims) = s.press("l\n") else { panic!("nothing to delete") };
+    let Action::Delete(victims) = s.press("y\n") else { panic!("nothing to delete") };
     assert_eq!(ground(&mut s, "big"), red, "while it is deleted");
     s.delete(&victims);
     assert_eq!(ground(&mut s, "mid"), yellow);
@@ -193,7 +199,9 @@ fn deleting_asks_first_and_takes_only_what_is_marked() {
         s.delete(&victims);
         assert!(!s.root.join("big/a.log").exists() && s.root.join("big/b.txt").exists());
     } else {
-        s.app.deleted(&victims, Outcome { gone: victims.iter().map(|v| v.item).collect(), frees: 400 << 10, ..Outcome::default() }, Seen::default(), 0);
+        let gone: Vec<_> = victims.iter().map(|v| v.item).collect();
+        s.app.changed(&gone, Vec::new(), Seen::default());
+        s.app.deleted(&victims, Outcome { gone, frees: 400 << 10, ..Outcome::default() }, 0);
     }
     assert!(s.names().is_empty() && s.show(100, 24).contains("Deleted 2 items, 400.0 KiB freed"));
     s.press("\x1b");
@@ -248,12 +256,12 @@ fn copies_are_listed_by_path() {
 fn help_scrolls_in_a_short_window() {
     let mut s = Screen::new("help", false);
     s.press("?l");
-    assert!(!s.show(64, 14).contains("delete marked, or this one"));
+    assert!(!s.show(64, 14).contains("open the trash"));
     s.press("jjjjjjjjj");
-    assert!(s.show(64, 14).contains("delete marked, or this one"));
+    assert!(s.show(64, 14).contains("open the trash"));
     s.show(64, 14);
     s.press("k");
-    assert!(!s.show(64, 14).contains("delete marked, or this one"), "scrolling past the end costs nothing");
+    assert!(!s.show(64, 14).contains("open the trash"), "scrolling past the end costs nothing");
 }
 
 #[test]
@@ -272,7 +280,7 @@ fn every_window_draws_at_every_size() {
     }
 }
 
-/// At every size of the window: `yes` counts only when the name, the size and the buttons
+/// At every size of the window: an answer counts only when the name, the size and the buttons
 /// were on the screen.
 #[test]
 fn a_question_that_does_not_fit_cannot_be_answered() {
@@ -289,9 +297,9 @@ fn fits_or_is_not_answered(s: &mut Screen, simple: bool) {
         s.show(width, height);
         s.send(KeyCode::Char('d'));
         let text = s.show(width, height);
-        let complete = ["Delete big/?", "Frees", "  no  ", "  yes  "].iter().all(|w| text.contains(w));
-        // "On disk", "Frees" where it has a column, and the sum below.
-        let sizes = if simple && width >= 52 { 3 } else { 2 };
+        let complete = ["Delete big/?", "Frees", "when emptied", "  no  ", "  trash  ", "  delete  "].iter().all(|w| text.contains(w));
+        // "On disk", "Frees" where it has a column, and the sums below.
+        let sizes = if simple && width >= 52 { 4 } else { 3 };
         assert_eq!(text.matches(" 600.0 KiB").count(), if complete { sizes } else { 0 }, "{width}x{height}\n{text}");
         s.app.key(KeyEvent::from(KeyCode::Char('y')));
         s.show(width, height);
@@ -339,7 +347,7 @@ fn a_question_is_complete_at_every_size() {
                     continue;
                 }
                 answered += 1;
-                assert!(["Frees  ", "  no  ", "  yes  "].iter().all(|w| text.contains(w)), "{width}x{height}\n{text}");
+                assert!(["Frees  ", "  no  ", "  delete  "].iter().all(|w| text.contains(w)), "{width}x{height}\n{text}");
                 if many {
                     let more = text.split_once("and ").map_or(0, |(_, more)| more.split(' ').next().unwrap().parse().unwrap());
                     assert_eq!(text.matches("item-").count() + more, 16, "{width}x{height}\n{text}");
@@ -394,7 +402,7 @@ fn the_question_tells_items_apart() {
                 s.show(width, height);
                 s.press("d");
                 let text = s.show(width, height);
-                if text.contains("  yes  ") && !text.contains("and 1 more") {
+                if text.contains("  delete  ") && !text.contains("and 1 more") {
                     let rows: Vec<&str> = text.lines().map(|l| l.trim_matches('"').trim()).collect();
                     let joined: String = rows.iter().flat_map(|l| l.split("  ").filter(|part| !part.contains("iB"))).map(str::trim).collect();
                     let end = |name: &str| name.rsplit(['/', '-']).next().unwrap().to_owned();
@@ -460,8 +468,8 @@ fn the_last_copy_is_not_said_to_stay() {
         s.press(if rescan { "d" } else { "d\x1b" });
         fs::remove_file(r.join("other/y")).unwrap();
         if rescan {
-            // `yes` after the other name went: refused, since the question said it stays.
-            let Action::Delete(victims) = s.press("l\n") else { panic!("nothing to delete") };
+            // `delete` after the other name went: refused, since the question said it stays.
+            let Action::Delete(victims) = s.press("y\n") else { panic!("nothing to delete") };
             s.delete(&victims);
             assert!(r.join("x").exists() && victims[0].path == Path::new("x"));
             let dir = s.app.tree.entry(s.app.tree.find("other").unwrap()).dir;
@@ -500,25 +508,28 @@ fn the_last_copy_is_not_said_to_stay() {
 
 /// Not chosen by a key that came while the window was too small for the question.
 #[test]
-fn yes_is_not_chosen_unseen() {
+fn no_answer_is_chosen_unseen() {
     let mut s = Screen::new("unseen", false);
-    s.show(100, 6);
-    s.press("dl");
-    s.show(100, 24);
-    assert!(matches!(s.press("\n"), Action::None));
+    for key in ["l", "y", "t"] {
+        s.show(100, 6);
+        s.press("d");
+        s.press(key);
+        s.show(100, 24);
+        assert!(matches!(s.press("\n"), Action::None), "{key}");
+    }
 }
 
 #[test]
 fn already_gone_is_said_only_of_what_is_gone() {
     let mut s = Screen::new("gone", false);
-    let Action::Delete(victims) = s.press("dl\n") else { panic!("nothing to delete") };
+    let Action::Delete(victims) = s.press("dy\n") else { panic!("nothing to delete") };
     let inside = s.app.tree.find("big/a.log").unwrap();
     let mut out = Outcome { missing: vec![inside], ..Outcome::default() };
-    s.app.deleted(&victims, std::mem::take(&mut out), Seen::default(), 0);
+    s.app.deleted(&victims, std::mem::take(&mut out), 0);
     assert!(s.show(100, 24).contains("Nothing deleted"));
-    let Action::Delete(victims) = s.press("dl\n") else { panic!("nothing to delete") };
+    let Action::Delete(victims) = s.press("dy\n") else { panic!("nothing to delete") };
     let out = Outcome { missing: vec![victims[0].item], ..Outcome::default() };
-    s.app.deleted(&victims, out, Seen::default(), 0);
+    s.app.deleted(&victims, out, 0);
     assert!(s.show(100, 24).contains("Already gone"));
 }
 
@@ -912,7 +923,7 @@ fn the_question_says_in_which_folder() {
                 s.show(width, height);
                 s.press("d");
                 let text = s.show(width, height);
-                if text.contains("  yes  ") {
+                if text.contains("  delete  ") {
                     let names = names_asked_about(&text);
                     // The other view starts every name at the scanned folder.
                     let whole = if simple { names.contains(&format!("{}/{folder}", r.display())) } else { keys == "  " || names.contains(folder) };
@@ -941,13 +952,14 @@ fn names_in_a_question_start_where_the_first_line_says() {
     s.press("jlj h");
     s.key(KeyCode::Home);
     s.press("ljj ");
-    assert!(s.show(100, 24).contains("2 marked"), "{}", s.show(100, 24));
+    assert!(s.show(100, 24).contains("2 marked"));
     for simple in [true, false] {
         s.app.show_simple(simple);
         s.press("d");
         let text = s.show(100, 24);
         assert!(text.contains(&format!("{}", r.display())), "{text}");
-        assert!(!simple || text.lines().next().unwrap().contains(&format!("\" {}  ", r.display())), "{text}");
+        let all = trdu::text::size(s.app.tree.total().disk);
+        assert!(!simple || text.lines().next().unwrap().contains(&format!("\" {}  {all} ", r.display())), "{text}");
         assert!(text.contains("mid/node_modules/") && text.contains("big/deep/"), "{text}");
         assert!(text.contains("shared with big/kept") && text.contains("KiB, big/deep "), "{text}");
         s.press("\x1b");
@@ -979,4 +991,303 @@ fn the_simple_question_cuts_no_name_without_need() {
             assert!(names_asked_about(&asked[1]).contains(n) || !names_asked_about(&asked[0]).contains(n), "{width}x{height}\n{}", asked[1]);
         }
     }
+}
+
+impl Screen {
+    /// What the program does after `trash`.
+    fn trashed(&mut self, victims: &[Victim]) {
+        let (out, moved) = self.app.bins.take(&self.app.tree, victims, &Default::default(), &mut |_, _| Answer::Skip);
+        let paths: Vec<_> = moved.iter().flat_map(|m| [m.from.clone(), m.path(), m.note()]).collect();
+        let (gone, new) = trash::changes(&self.app.tree, &paths, &Options::default(), &Progress::default());
+        let seen = look::after_change(&self.app.tree, &gone, &new, 4);
+        self.app.changed(&gone, new, seen);
+        self.app.trashed(victims, out, moved, 0);
+    }
+    /// The trash as the key `T` shows it.
+    fn trash(&self) -> App {
+        let contents = self.app.bins.contents(&self.app.tree, &Options::default(), &Progress::default()).unwrap();
+        App::of_trash(contents, &self.app, None)
+    }
+    /// Moves the selected item to the trash with the keys.
+    fn throw(&mut self) {
+        let Action::Trash(victims) = self.press("dt\n") else { panic!("nothing to move: {}", self.show(100, 24)) };
+        self.trashed(&victims);
+    }
+    /// The button that is chosen.
+    fn chosen(&mut self) -> String {
+        let mut t = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        t.draw(|f| self.app.draw(f)).unwrap();
+        let buf = t.backend().buffer();
+        let on = |x: u16, y: u16| buf[(x, y)].modifier.contains(Modifier::REVERSED) || buf[(x, y)].bg == Color::Red;
+        let lines = (0..30).map(|y| (0..100).filter(|x| on(*x, y)).map(|x| buf[(x, y)].symbol()).collect::<String>().trim().to_owned());
+        lines.filter(|l| ["no", "trash", "delete"].contains(&l.as_str())).collect()
+    }
+}
+
+#[test]
+fn the_question_offers_the_trash() {
+    let mut s = Screen::new("offer", false);
+    // Enough to be seen in the free space.
+    let more = fs::File::create(s.root.join("big/more")).unwrap();
+    assert_eq!(unsafe { libc::posix_fallocate(more.as_raw_fd(), 0, 3 << 30) }, 0);
+    more.sync_all().unwrap();
+    drop(more);
+    s.app.rescanned(0, scan(&s.root, &Options::default(), &Progress::default()).unwrap(), Seen::default());
+    for simple in [true, false] {
+        s.app.show_simple(simple);
+        s.press("d");
+        let answer = s.answer();
+        assert_eq!(answer, ["Frees  3.0 GiB", "Trash  0 B, 3.0 GiB when emptied", "no       trash       delete"]);
+        // `no` at first, and no way from one end to the other without the keys for it.
+        let mut seen = vec![s.chosen()];
+        for key in ["h", "l", "l", "l", "h", "\t", "\t", "\t", "y", "t"] {
+            s.press(key);
+            seen.push(s.chosen());
+        }
+        assert_eq!(seen, ["no", "no", "trash", "delete", "delete", "trash", "delete", "no", "trash", "delete", "trash"]);
+        // A move adds nothing to the free space.
+        let after = |s: &mut Screen| s.show(100, 24).contains(" after");
+        assert!(!after(&mut s) && s.press("l") == Action::None && after(&mut s));
+        s.press("\x1b  ");
+        assert!(s.show(100, 24).contains("2 marked"));
+        s.press("dt");
+        assert!(!after(&mut s) && matches!(s.press("\n"), Action::Trash(v) if v.len() == 2));
+        assert!(!after(&mut s) && !s.show(100, 24).contains("marked"), "nor while it is under way");
+        s.app.changed(&[], Vec::new(), Seen::default());
+        s.key(KeyCode::Home);
+        s.press("dt");
+        assert!(matches!(s.press("\n"), Action::Trash(v) if v.len() == 1));
+        s.app.changed(&[], Vec::new(), Seen::default());
+        s.press("dl");
+        assert_eq!(s.press("n"), Action::None);
+        assert!(!s.show(100, 24).contains("Delete big/?"));
+    }
+}
+
+/// Where there is no trash the question says why. Its answer keeps its place and does nothing, or
+/// the keys that mean it elsewhere would delete.
+#[test]
+fn without_a_trash_there_is_no_such_answer() {
+    if !common::sandboxed() {
+        return;
+    }
+    let mut s = Screen::new("no-trash", false);
+    fs::set_permissions(s.root.join("mid/node_modules"), fs::Permissions::from_mode(0o500)).unwrap();
+    for simple in [true, false] {
+        s.app.show_simple(simple);
+        s.press("d");
+        s.press("\x1b");
+        s.key(KeyCode::Home);
+        s.press("jd");
+        let answer = s.answer();
+        assert!(answer.contains(&"Trash  none, mid/node_modules/x locked".into()) && answer.contains(&"no       trash       delete".into()), "{answer:?}");
+        s.press("t");
+        assert_eq!(s.chosen(), "no");
+        assert_eq!(s.press("l\n"), Action::None);
+        assert_eq!(s.chosen(), "trash", "the question is still there");
+        s.press("l");
+        assert_eq!(s.chosen(), "delete");
+        s.press("t");
+        assert_eq!(s.chosen(), "delete");
+        assert!(matches!(s.press("\n"), Action::Delete(v) if v.len() == 1));
+    }
+    fs::set_permissions(s.root.join("mid/node_modules"), fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// Two things that were at the same place, and what a move says.
+#[test]
+fn the_question_knows_what_is_in_the_trash_already() {
+    if !common::sandboxed() {
+        return;
+    }
+    let mut s = Screen::new("in-trash", false);
+    s.app.bins = Bins::new(Some(s.root.join("mid")));
+    fs::hard_link(s.root.join("big/a.log"), s.root.join("again")).unwrap();
+    s.app.rescanned(0, scan(&s.root, &Options::default(), &Progress::default()).unwrap(), Seen::default());
+    for simple in [true, false] {
+        s.app.show_simple(simple);
+        s.key(KeyCode::Home);
+        let on = |s: &Screen| s.app.tree.name(s.app.selected().unwrap()) == "again";
+        (0..4).for_each(|_| drop((!on(&s)).then(|| s.press("j"))));
+        assert!(on(&s));
+        s.throw();
+        s.key(KeyCode::Home);
+        s.press("d");
+        let answer = s.answer();
+        assert!(answer.contains(&"Frees  300.0 KiB".into()) && answer.contains(&"Trash  0 B, 300.0 to 600.0 KiB when emptied".into()), "{answer:?}");
+        assert!(s.show(40, 16).contains("0 B, ≤ 600.0 KiB when emptied"), "{}", s.show(40, 16));
+        s.press("\x1b");
+        let Action::PutBack(moved, _) = s.press("z") else { panic!("nothing to undo") };
+        moved[0].put_back().unwrap();
+        s.app.rescanned(0, scan(&s.root, &Options::default(), &Progress::default()).unwrap(), Seen::default());
+    }
+}
+
+/// Something changed at the last moment, and something new had its place already.
+#[test]
+fn what_could_not_be_moved_back_is_said_and_can_be_undone() {
+    if !common::sandboxed() {
+        return;
+    }
+    let mut s = Screen::new("stuck", false);
+    for simple in [true, false] {
+        s.app.show_simple(simple);
+        let Action::Trash(victims) = s.press("dt\n") else { panic!("nothing to move") };
+        let (mut out, moved) = s.app.bins.take(&s.app.tree, &victims, &Default::default(), &mut |_, _| Answer::Skip);
+        out.gone.clear();
+        out.kept = vec![("big".into(), "changed since the scan, in the trash now".into())];
+        out.kept_count = 1;
+        s.app.trashed(&victims, out, moved.clone(), 0);
+        let text = s.show(100, 24);
+        assert!(["Not moved", "changed since the scan, in the trash now", "Moved big/ to the trash, 0 B freed"].iter().all(|w| text.contains(w)), "{text}");
+        let small = s.show(44, 16);
+        assert!(small.contains("changed since the scan, in the trash now"), "{small}");
+        s.press("\x1b");
+        assert!(matches!(s.press("z"), Action::PutBack(m, _) if m == moved));
+        moved[0].put_back().unwrap();
+    }
+}
+
+#[test]
+fn the_trash_says_what_was_where() {
+    if !common::sandboxed() {
+        return;
+    }
+    let mut s = Screen::new("shelf", false);
+    s.press("jj");
+    s.throw();
+    let text = s.show(100, 24);
+    assert!(text.contains("Moved .hidden to the trash, 0 B freed") && text.contains("z undo") && !s.names().contains(&".hidden".into()), "{text}");
+    let small = s.show(40, 14);
+    assert!(small.contains(" Trashed .hidden, 0 B freed   ") && small.contains("z undo"), "{small}");
+    s.show(100, 24);
+    s.press("j");
+    assert!(!s.show(100, 24).contains("z undo"), "it is about the last thing that was done");
+    fs::write(s.root.join(".hidden"), vec![7; 90 << 10]).unwrap();
+    fs::File::open(s.root.join(".hidden")).unwrap().sync_all().unwrap();
+    s.app.rescanned(0, scan(&s.root, &Options::default(), &Progress::default()).unwrap(), Seen::default());
+    s.key(KeyCode::Home);
+    s.press("jj");
+    assert_eq!(s.app.tree.name(s.app.selected().unwrap()), "mid");
+    s.press("k");
+    s.throw();
+    s.key(KeyCode::Home);
+    s.throw();
+
+    let folder = s.root.display().to_string();
+    let files = s.root.with_extension("data").join("Trash/files");
+    let date = |name: &str, date: &str| {
+        let note = format!("[Trash Info]\nPath={}\nDeletionDate={date}\n", s.root.join(".hidden").display());
+        fs::write(files.with_file_name(format!("info/{name}.trashinfo")), note).unwrap();
+    };
+    let twin = files.read_dir().unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).find(|n| n.starts_with(".hidden") && n != ".hidden").unwrap();
+    for (simple, same_minute) in [(true, true), (true, false), (false, false), (false, true)] {
+        date(".hidden", "2026-12-01T10:07:33");
+        date(&twin, if same_minute { "2026-12-01T10:07:34" } else { "2026-12-01T10:08:33" });
+        s.app.show_simple(simple);
+        let mut t = Screen { app: s.trash(), root: PathBuf::from("/nothing"), size: (140, 30) };
+        let text = t.show(140, 30);
+        let rows: Vec<&str> = text.lines().filter(|l| l.contains(&folder)).collect();
+        assert!(rows.len() == 3 && rows[0].contains(&format!("big/     {folder} ")) && rows[1].contains("92.0 KiB") && rows[2].contains("52.0 KiB"), "{text}");
+        // The day has a column in the advanced view.
+        let time = |row: &str| row.split(&format!(".hidden  {folder}  ")).nth(1).unwrap().trim_matches(['"', ' ']).to_owned();
+        // With seconds if they went in the same minute.
+        let length = if simple { 11 } else { 0 } + if same_minute { 8 } else { 5 };
+        assert!(rows[1..].iter().all(|r| time(r).len() == length), "{text}");
+        assert!(!rows[0].trim_matches(['"', ' ']).ends_with(|c: char| c.is_ascii_digit() && !folder.ends_with(c)), "only what looks the same needs its date");
+        assert!(text.contains("Trash") && text.contains("z put back  d delete  e empty  Esc back   ? help"));
+
+        // The way out of the trash is the last to go in a small window, and nothing is cut in two.
+        for (width, keys) in [(80, "z put back  d delete  e empty  Esc back   ? help"), (48, "z put back  d delete  Esc back   ? help"), (40, "z put back  Esc back   ? help")] {
+            let last = t.show(width, 16).lines().last().unwrap().trim_matches(['"', ' ']).to_owned();
+            assert!(last.ends_with(keys) && ["", "On disk 744.0 KiB   7 items"].contains(&last[..last.len() - keys.len()].trim_end()), "{width}: {last}");
+        }
+        t.show(140, 30);
+
+        // The question names where it was, and there is no trash in the trash.
+        t.press("d");
+        let text = t.show(140, 30);
+        assert!(text.contains("Delete big/ from the trash?") && text.contains(&format!("{folder}/big/")), "{text}");
+        assert!(t.answer().ends_with(&["Frees  600.0 KiB".into(), "no       delete".into()]));
+        t.press("t");
+        assert_eq!(t.chosen(), "no");
+        t.press("\x1b");
+        assert!(matches!(t.press("e"), Action::None));
+        assert!(t.show(140, 30).contains("Empty the trash, 3 items?"));
+        assert!(matches!(t.press("y\n"), Action::Delete(v) if v.len() == 3));
+
+        // Keys of the list that mean nothing here do nothing.
+        let mut t = Screen { app: s.trash(), root: PathBuf::from("/nothing"), size: (140, 30) };
+        // Without the lines about the disk: other tests change the free space.
+        let below = |t: &mut Screen| t.show(140, 30).lines().skip(2).collect::<String>();
+        let before = below(&mut t);
+        for key in ["l", "\n", "/", "f", "D", "b"] {
+            assert_eq!(t.press(key), Action::None);
+            assert_eq!(below(&mut t), before, "{key:?}");
+        }
+        for (key, twice) in [("h", "\x1b"), ("q", "T")] {
+            assert!(t.press(key) == Action::Back && t.press(twice) == Action::Back);
+        }
+        assert!(matches!(t.press("jz"), Action::PutBack(m, _) if m.len() == 1 && m[0].from == s.root.join(".hidden")));
+        assert!(matches!(t.press("*z"), Action::PutBack(m, out) if m.len() == 3 && out == Outcome::default()));
+        for (w, h) in [(1, 1), (24, 8), (30, 8), (39, 9), (40, 11), (60, 12), (84, 27), (100, 28), (250, 70)] {
+            for keys in ["", "?", "\x1b", "i", "\x1b", "d", "\x1b", "*d", "\x1b"] {
+                if !keys.is_empty() {
+                    t.press(keys);
+                }
+                t.show(w, h);
+            }
+        }
+    }
+    // One without a note does not keep the others, and it is named in full.
+    date(&twin, "2026-12-01T10:08:33");
+    let mut t = Screen { app: s.trash(), root: PathBuf::from("/nothing"), size: (140, 30) };
+    t.app.show_simple(true);
+    let text = t.show(140, 30);
+    assert!(text.lines().any(|l| l.trim_matches(['"', ' ']).ends_with("  2026-12-01 10:07")), "{text}");
+    // Where not all of the list is on the screen, the last line says so.
+    let more: Vec<PathBuf> = (0..9).map(|n| files.join(format!("more{n}"))).collect();
+    more.iter().for_each(|f| fs::write(f, "x").unwrap());
+    let mut t = Screen { app: s.trash(), root: PathBuf::from("/nothing"), size: (140, 30) };
+    for simple in [true, false] {
+        t.app.show_simple(simple);
+        assert!(!t.show(60, 40).contains(" of 12"));
+        for (w, h) in [(60, 12), (100, 12), (140, 12)] {
+            assert!(t.show(w, h).contains("\" 1 of 12"), "{}", t.show(w, h));
+            // With something marked, that is what the line begins with.
+            t.press(" ");
+            let last = t.show(w, h).lines().last().unwrap().to_owned();
+            assert!(last.contains("1 marked") && (w < 100 || last.contains("2 of 12   z put back  d delete")), "{last}");
+            t.press("k ");
+            assert!(!t.show(w, h).contains("marked"), "{}", t.show(w, h));
+            t.key(KeyCode::Home);
+        }
+    }
+    more.iter().for_each(|f| fs::remove_file(f).unwrap());
+    fs::write(files.join("unknown"), vec![7; 700 << 10]).unwrap();
+    let mut t = Screen { app: s.trash(), root: PathBuf::from("/nothing"), size: (140, 30) };
+    assert_eq!(t.press("z"), Action::None);
+    let text = t.show(140, 30);
+    assert!(text.contains(&format!(" {}/unknown  folder unknown", files.display())), "{text}");
+    assert!(matches!(t.press("\n*z"), Action::PutBack(m, out) if m.len() == 3 && out.kept_count == 1));
+    // `e` is about all of them, whatever is marked.
+    t.press("\x1b");
+    let mut t = Screen { app: s.trash(), root: PathBuf::from("/nothing"), size: (140, 30) };
+    t.press(" e");
+    assert!(t.show(140, 30).contains("Empty the trash, 4 items?"));
+    t.press("\x1b");
+    assert!(!t.show(140, 30).contains("marked"));
+    // One that no delete touches does not keep the others there for ever.
+    if common::subvolume(&files.join("sub")) {
+        let mut t = Screen { app: s.trash(), root: PathBuf::from("/nothing"), size: (140, 30) };
+        t.press("e");
+        assert!(t.show(140, 30).contains("btrfs subvolume or dataset"));
+        t.press("\nd");
+        assert!(t.show(140, 30).contains("Delete 4 items from the trash?"), "{}", t.show(140, 30));
+        fs::remove_dir(files.join("sub")).unwrap();
+    }
+    s.app.bins = Bins::new(None);
+    let mut t = Screen { app: s.trash(), root: PathBuf::from("/nothing"), size: (100, 24) };
+    assert!(t.show(100, 24).contains("Empty") && !t.show(100, 24).contains("free"));
+    assert!(["z", "d", "e"].iter().all(|k| t.press(k) == Action::None && t.show(100, 24).contains("Empty")));
 }

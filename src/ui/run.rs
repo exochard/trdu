@@ -1,5 +1,6 @@
 //! The event loop, and the work done while the screen stays alive.
 
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -23,7 +24,8 @@ use crate::look;
 use crate::scan::{self, Options, scan, scan_at};
 use crate::sys;
 use crate::text;
-use crate::tree::{Item, ROOT};
+use crate::trash::{self, Moved};
+use crate::tree::{Item, ROOT, Tree};
 
 /// Often enough to look alive, rarely enough to cost nothing.
 const TICK: Duration = Duration::from_millis(80);
@@ -46,7 +48,7 @@ pub fn run(path: &Path, opt: &Options, read_only: u8, simple: Option<bool>) -> i
         let _ = execute!(io::stdout(), DisableBracketedPaste);
         hook(info);
     }));
-    let result = browse(&mut terminal, path, opt, read_only, simple);
+    let result = start(&mut terminal, path, opt, read_only, simple);
     // The terminal may be gone, which is no reason to crash.
     let _ = close_terminal();
     if result.is_err() {
@@ -74,9 +76,7 @@ fn close_terminal() -> io::Result<()> {
 
 /// Where the view used last is kept.
 fn view_file() -> Option<PathBuf> {
-    let folder = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
-    let state = folder("XDG_STATE_HOME").or_else(|| Some(folder("HOME")?.join(".local/state")))?;
-    Some(state.join("trdu/view"))
+    Some(sys::user_folder("XDG_STATE_HOME", ".local/state")?.join("trdu/view"))
 }
 
 /// Without a place for it the next start is simple again, which is no reason to complain.
@@ -102,10 +102,27 @@ fn plain_file(path: &Path, how: &mut OpenOptions) -> io::Result<File> {
     if file.metadata()?.is_file() { Ok(file) } else { Err(io::ErrorKind::Unsupported.into()) }
 }
 
-fn browse(terminal: &mut DefaultTerminal, path: &Path, opt: &Options, read_only: u8, simple: Option<bool>) -> io::Result<()> {
-    let mut app = App::new(work_shown(terminal, None, path, |p| scan(path, opt, p))?, read_only > 0);
+fn start(terminal: &mut DefaultTerminal, path: &Path, opt: &Options, read_only: u8, simple: Option<bool>) -> io::Result<()> {
+    let mut app = App::new(work_shown(terminal, None, whole(path), "q quit", |p| scan(path, opt, p))?, read_only > 0);
     app.shell = read_only < 2;
     app.show_simple(simple.unwrap_or_else(|| last_view().is_none_or(|view| view.trim() != "advanced")));
+    browse(terminal, &mut app, opt)?;
+    // Freeing millions of entries one by one only delays the exit.
+    std::mem::forget(app);
+    Ok(())
+}
+
+/// How a list was left.
+#[derive(PartialEq)]
+enum Left {
+    Quit,
+    Back,
+    /// To be read again.
+    Again,
+}
+
+/// Shows a list and does what the keys say until the user leaves it.
+fn browse(terminal: &mut DefaultTerminal, app: &mut App, opt: &Options) -> io::Result<Left> {
     let mut asked = false;
     loop {
         terminal.draw(|f| app.draw(f))?;
@@ -128,7 +145,7 @@ fn browse(terminal: &mut DefaultTerminal, path: &Path, opt: &Options, read_only:
             Event::Key(k) if k.kind != KeyEventKind::Release => {
                 let before = app.simple;
                 let action = app.key(k);
-                if app.simple != before && read_only == 0 {
+                if app.simple != before && !app.read_only {
                     remember(app.simple);
                 }
                 action
@@ -141,10 +158,19 @@ fn browse(terminal: &mut DefaultTerminal, path: &Path, opt: &Options, read_only:
         };
         match action {
             Action::None => {}
-            Action::Quit => break,
-            Action::Rescan(dir) => rescan(terminal, &mut app, dir, opt)?,
-            Action::Look(victims) => look_shown(terminal, &mut app, victims, opt)?,
-            Action::Delete(victims) => delete_shown(terminal, &mut app, victims, opt)?,
+            Action::Quit => return Ok(Left::Quit),
+            Action::Back => return Ok(Left::Back),
+            Action::Rescan(_) if app.shelf.is_some() => return Ok(Left::Again),
+            Action::Rescan(dir) => rescan(terminal, app, dir, opt)?,
+            Action::Look(victims) => look_shown(terminal, app, victims, opt)?,
+            Action::Delete(victims) => delete_shown(terminal, app, victims, false, opt)?,
+            Action::Trash(victims) => delete_shown(terminal, app, victims, true, opt)?,
+            Action::PutBack(moved, refused) => put_back_shown(terminal, app, moved, refused, opt)?,
+            Action::OpenTrash => {
+                if trash_shown(terminal, app, opt)? == Left::Quit {
+                    return Ok(Left::Quit);
+                }
+            }
             Action::Shell(dir) => {
                 close_terminal()?;
                 let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
@@ -156,8 +182,80 @@ fn browse(terminal: &mut DefaultTerminal, path: &Path, opt: &Options, read_only:
             }
         }
     }
-    // Freeing millions of entries one by one only delays the exit.
-    std::mem::forget(app);
+}
+
+/// Shows what is in the trash, and then what became of the list.
+fn trash_shown(terminal: &mut DefaultTerminal, app: &mut App, opt: &Options) -> io::Result<Left> {
+    let (mut touched, mut last): (Vec<PathBuf>, Option<App>) = (Vec::new(), None);
+    let left = loop {
+        let (bins, tree) = (&app.bins, &app.tree);
+        let contents = match work_shown(terminal, Some(app), "Trash".into(), "q stop", |p| bins.contents(tree, opt, p)) {
+            Ok(contents) => contents,
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Err(e),
+            Err(e) => {
+                app.message = Some(if e.kind() == io::ErrorKind::Interrupted { "Scan stopped".into() } else { format!("Cannot scan: {}", reason(&e)) });
+                break Left::Back;
+            }
+        };
+        let mut trash = App::of_trash(contents, app, last.as_ref());
+        let left = browse(terminal, &mut trash, opt)?;
+        touched.extend(trash.shelf.iter_mut().flat_map(|shelf| shelf.touched.drain(..)));
+        if app.simple != trash.simple {
+            app.show_simple(trash.simple);
+        }
+        if left != Left::Again {
+            break left;
+        }
+        last = Some(trash);
+    };
+    if left == Left::Back && !touched.is_empty() {
+        let tree = &app.tree;
+        let (gone, new, seen) = work_shown(terminal, Some(app), whole(&tree.root), "", |p| Ok(look_at(tree, &touched, opt, p)))?;
+        app.changed(&gone, new, seen);
+    }
+    Ok(left)
+}
+
+/// What became of these whole paths, for `App::changed`.
+fn look_at(tree: &Tree, paths: &[PathBuf], opt: &Options, p: &scan::Progress) -> (Vec<Item>, Vec<(u32, Tree)>, look::Seen) {
+    let (gone, new) = trash::changes(tree, paths, opt, p);
+    let seen = look::after_change(tree, &gone, &new, opt.threads);
+    (gone, new, seen)
+}
+
+/// Moves things back out of the trash, folders before what was in them.
+fn put_back_shown(terminal: &mut DefaultTerminal, app: &mut App, mut moved: Vec<Moved>, mut out: delete::Outcome, opt: &Options) -> io::Result<()> {
+    app.moves = true;
+    let (tree, in_trash) = (&app.tree, app.shelf.is_some());
+    let (back, left, out, touched, (gone, new, seen)) = work_shown(terminal, Some(app), "Trash".into(), "", |p| {
+        let (mut back, mut left, mut touched) = (Vec::new(), Vec::new(), Vec::new());
+        moved.sort_by_key(|m| m.from.components().count());
+        for m in moved {
+            match m.put_back() {
+                Ok(()) => {
+                    touched.extend([m.path(), m.note(), m.from.clone()]);
+                    back.push(m);
+                }
+                Err(e) => {
+                    // Something else can be there now.
+                    touched.push(m.from.clone());
+                    out.keep(m.from.clone(), reason(&e));
+                    left.push(m);
+                }
+            }
+        }
+        // The trash lists nothing but what is in it.
+        let paths: Vec<PathBuf> = if in_trash { back.iter().map(Moved::path).collect() } else { touched.clone() };
+        let found = look_at(tree, &paths, opt, p);
+        Ok((back, left, out, touched, found))
+    })?;
+    app.changed(&gone, new, seen);
+    app.touch(&touched);
+    if !in_trash && !left.is_empty() {
+        // The next `z` is about the move before.
+        app.undo.insert(0, left);
+    }
+    app.back_again(&back, out);
     Ok(())
 }
 
@@ -165,7 +263,7 @@ fn browse(terminal: &mut DefaultTerminal, path: &Path, opt: &Options, read_only:
 fn look_shown(terminal: &mut DefaultTerminal, app: &mut App, victims: Vec<Victim>, opt: &Options) -> io::Result<()> {
     let items: Vec<Item> = victims.iter().map(|v| v.item).collect();
     let tree = &app.tree;
-    let seen = work_shown(terminal, Some(app), &tree.root, |p| match look::before_delete(tree, &items, opt.threads, p) {
+    let seen = work_shown(terminal, Some(app), whole(&tree.root), "q stop", |p| match look::before_delete(tree, &items, opt.threads, p) {
         _ if p.stop.load(Ordering::Relaxed) => Err(io::ErrorKind::Interrupted.into()),
         seen => Ok(seen),
     });
@@ -257,11 +355,11 @@ fn rescan(terminal: &mut DefaultTerminal, app: &mut App, dir: u32, opt: &Options
         Ok((at, folder)) => (at, Ok(folder)),
         Err(_) => (ROOT, sys::walk_path(&app.tree.root)),
     };
-    let (path, whole) = (app.tree.full_path(dir), app.tree.root.clone());
+    let (path, root) = (app.tree.full_path(dir), app.tree.root.clone());
     let tree = &app.tree;
     let new = folder.and_then(|at| {
-        work_shown(terminal, Some(app), &path, |p| {
-            let new = scan_at(at, path.clone(), &whole, opt, p)?;
+        work_shown(terminal, Some(app), whole(&path), "q stop", |p| {
+            let new = scan_at(at, path.clone(), &root, opt, p)?;
             let seen = look::after_rescan(tree, dir, &new, opt.threads, p);
             if p.stop.load(Ordering::Relaxed) { Err(io::ErrorKind::Interrupted.into()) } else { Ok((new, seen)) }
         })
@@ -275,16 +373,20 @@ fn rescan(terminal: &mut DefaultTerminal, app: &mut App, dir: u32, opt: &Options
     Ok(())
 }
 
-/// Runs something that takes long, shows how far it is, and lets the user stop it.
-fn work_shown<T: Send>(terminal: &mut DefaultTerminal, app: Option<&App>, path: &Path, work: impl FnOnce(&scan::Progress) -> io::Result<T> + Send) -> io::Result<T> {
+fn whole(path: &Path) -> String {
+    std::fs::canonicalize(path).map(|r| text::name(r.as_os_str())).unwrap_or_default()
+}
+
+/// Runs something that takes long, and shows how far it is and what it is about. `keys` are those
+/// that stop it, if it can be stopped.
+fn work_shown<T: Send>(terminal: &mut DefaultTerminal, app: Option<&App>, about: String, keys: &str, work: impl FnOnce(&scan::Progress) -> io::Result<T> + Send) -> io::Result<T> {
     let p = scan::Progress::default();
-    let root = std::fs::canonicalize(path).map(|r| text::name(r.as_os_str())).unwrap_or_default();
     std::thread::scope(|s| {
         let job = s.spawn(|| work(&p));
         let start = Instant::now();
         let mut watch = || {
             while !job.is_finished() {
-                if pressed(pause(start))?.iter().any(stops) {
+                if pressed(pause(start))?.iter().any(stops) && !keys.is_empty() {
                     p.stop.store(true, Ordering::Relaxed);
                 }
                 if start.elapsed() < TICK {
@@ -298,16 +400,16 @@ fn work_shown<T: Send>(terminal: &mut DefaultTerminal, app: Option<&App>, path: 
                         app.window_in(area)
                     });
                     let at = p.at.lock().map(|at| text::name(at.as_os_str())).unwrap_or_default();
-                    let at = at.strip_prefix(&root).unwrap_or(&at).trim_start_matches('/');
+                    let at = at.strip_prefix(&about).unwrap_or(&at).trim_start_matches('/');
                     let bytes = p.bytes.load(Ordering::Relaxed);
                     let size = if bytes > 0 { format!(", {}", text::size(bytes)) } else { String::new() };
                     let lines = vec![
-                        Line::raw(text::keep_end(&root, 64)),
+                        Line::raw(text::keep_end(&about, 64)),
                         Line::default(),
                         Line::raw(format!("{}{size}", text::items(p.items.load(Ordering::Relaxed)))),
                         Line::raw(text::keep_ends(at, 64)),
                     ];
-                    window(f.buffer_mut(), area, "Scanning", if app.is_none() { "q quit" } else { "q stop" }, Color::Reset, lines);
+                    window(f.buffer_mut(), area, "Scanning", keys, Color::Reset, lines);
                 })?;
             }
             Ok(())
@@ -323,14 +425,15 @@ fn work_shown<T: Send>(terminal: &mut DefaultTerminal, app: Option<&App>, path: 
 
 const ANSWERS: [(Answer, &str); 3] = [(Answer::Stop, "stop"), (Answer::Skip, "skip"), (Answer::SkipAll, "skip all")];
 
-fn delete_shown(terminal: &mut DefaultTerminal, app: &mut App, victims: Vec<Victim>, opt: &Options) -> io::Result<()> {
+/// Deletes, or moves to the trash.
+fn delete_shown(terminal: &mut DefaultTerminal, app: &mut App, victims: Vec<Victim>, to_trash: bool, opt: &Options) -> io::Result<()> {
     let p = delete::Progress::default();
     let base = Base::new(&app.tree);
-    let (screen, tree) = (&*app, &app.tree);
+    let (screen, tree, bins) = (&*app, &app.tree, &app.bins);
     let (tell, told) = mpsc::channel();
     let (reply, replies) = mpsc::channel();
     let done = AtomicBool::new(false);
-    let ((out, seen), known) = std::thread::scope(|s| {
+    let ((out, moved, touched, found), known) = std::thread::scope(|s| {
         let job = s.spawn(|| {
             let (tell, replies) = (tell, replies);
             // Without an answer nothing more is deleted.
@@ -338,11 +441,22 @@ fn delete_shown(terminal: &mut DefaultTerminal, app: &mut App, victims: Vec<Vict
                 Ok(()) => replies.recv().unwrap_or(Answer::Stop),
                 Err(_) => Answer::Stop,
             };
-            let out = base.remove(tree, &victims, &p, &mut ask);
-            // What is left is looked at again. That is short, and nothing goes any more.
+            let (out, moved) = if to_trash { bins.take(tree, &victims, &p, &mut ask) } else { (base.remove(tree, &victims, &p, &mut ask), Vec::new()) };
+            // What is left is looked at again. Nothing goes any more.
             done.store(true, Ordering::Relaxed);
-            let seen = look::after_change(tree, &[&out.gone[..], &out.missing].concat(), &[], opt.threads);
-            (out, seen)
+            let paths = victims.iter().map(|v| tree.root.join(&v.path));
+            // The note of something that was missing already can be about the next one with its name.
+            let gone: HashSet<Item> = out.gone.iter().copied().collect();
+            let emptied = victims.iter().filter(|v| !to_trash && gone.contains(&v.item));
+            let notes: Vec<PathBuf> = emptied.filter_map(|v| bins.forget(&tree.root.join(&v.path))).collect();
+            // What changed on the way and could not be moved back has left something else there.
+            let left: HashSet<PathBuf> = victims.iter().filter(|v| !gone.contains(&v.item)).map(|v| tree.root.join(&v.path)).collect();
+            let swapped = moved.iter().filter(|m| left.contains(&m.from)).map(|m| m.from.clone());
+            let new: Vec<PathBuf> = moved.iter().flat_map(|m| [m.path(), m.note()]).chain(swapped).chain(notes).collect();
+            let (mut gone, new_there) = trash::changes(tree, &new, opt, &scan::Progress::default());
+            gone.extend(out.gone.iter().chain(&out.missing));
+            let seen = look::after_change(tree, &gone, &new_there, opt.threads);
+            (out, moved, paths.chain(new).collect::<Vec<PathBuf>>(), (gone, new_there, seen))
         });
         let start = Instant::now();
         let mut asking: Option<(PathBuf, String, usize)> = None;
@@ -383,7 +497,11 @@ fn delete_shown(terminal: &mut DefaultTerminal, app: &mut App, victims: Vec<Vict
                     match &asking {
                         None => {
                             let line = Line::raw(text::items(p.removed.load(Ordering::Relaxed)));
-                            let (title, corner, color) = if done.load(Ordering::Relaxed) { ("Scanning", "", Color::Reset) } else { ("Deleting", "q stop", Color::Red) };
+                            let (title, corner, color) = match to_trash {
+                                _ if done.load(Ordering::Relaxed) => ("Scanning", "", Color::Reset),
+                                true => ("Moving", "q stop", Color::Reset),
+                                false => ("Deleting", "q stop", Color::Red),
+                            };
                             window(f.buffer_mut(), area, title, corner, color, vec![line]);
                         }
                         Some((path, why, n)) => {
@@ -391,14 +509,12 @@ fn delete_shown(terminal: &mut DefaultTerminal, app: &mut App, victims: Vec<Vict
                                 let on = if i == *n { Modifier::REVERSED | Modifier::BOLD } else { Modifier::empty() };
                                 Span::styled(format!("  {name}  "), Style::new().add_modifier(on))
                             });
-                            let lines = vec![
-                                Line::raw(text::keep_ends(&text::name(path.as_os_str()), 60)),
-                                Line::styled(why.clone(), Style::new().fg(Color::Red)),
-                                Line::raw(format!("{} deleted so far", text::items(p.removed.load(Ordering::Relaxed)))),
-                                Line::default(),
-                                Line::from(choices.collect::<Vec<_>>()),
-                            ];
-                            window(f.buffer_mut(), area, "Cannot delete", "Esc stop", Color::Red, lines);
+                            let mut lines = vec![Line::raw(text::keep_ends(&text::name(screen.whole_in_trash(path).as_os_str()), 60)), Line::styled(why.clone(), Style::new().fg(Color::Red))];
+                            if !to_trash {
+                                lines.push(Line::raw(format!("{} deleted so far", text::items(p.removed.load(Ordering::Relaxed)))));
+                            }
+                            lines.extend([Line::default(), Line::from(choices.collect::<Vec<_>>())]);
+                            window(f.buffer_mut(), area, if to_trash { "Cannot move" } else { "Cannot delete" }, "Esc stop", Color::Red, lines);
                         }
                     }
                 })?;
@@ -418,6 +534,9 @@ fn delete_shown(terminal: &mut DefaultTerminal, app: &mut App, victims: Vec<Vict
         let out = job.join().map_err(|_| io::Error::other("the delete crashed"));
         watched.and(out).map(|out| (out, known))
     })?;
-    app.deleted(&victims, out, seen, known);
+    let (gone, new, seen) = found;
+    app.changed(&gone, new, seen);
+    app.touch(&touched);
+    if to_trash { app.trashed(&victims, out, moved, known) } else { app.deleted(&victims, out, known) }
     Ok(())
 }

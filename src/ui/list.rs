@@ -48,7 +48,7 @@ impl App {
     }
 
     pub(crate) fn list(&mut self) {
-        let mut rows = if self.flat { self.below() } else { self.tree.children(self.dir).filter(|(i, e)| self.wanted(*i, e)).map(|(i, _)| i).collect() };
+        let mut rows = if self.shelf.is_some() { self.on_the_shelf() } else if self.flat { self.below() } else { self.tree.children(self.dir).filter(|(i, e)| self.wanted(*i, e)).map(|(i, _)| i).collect() };
         self.more = 0;
         if self.flat && rows.len() > FLAT_ROWS {
             self.more = rows.len() - FLAT_ROWS;
@@ -60,6 +60,7 @@ impl App {
         self.rows = rows;
         self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
         self.levels = self.way_here();
+        self.sum_up();
     }
 
     fn way_here(&self) -> Vec<Level> {
@@ -73,7 +74,10 @@ impl App {
             Block { item, size: self.size(e), stays }
         };
         let level = |dir: u32| {
-            let mut blocks: Vec<Block> = self.tree.children(dir).map(block).collect();
+            let mut blocks: Vec<Block> = match &self.shelf {
+                Some(_) => self.rows.iter().map(|i| block((*i, self.tree.entry(*i)))).collect(),
+                None => self.tree.children(dir).map(block).collect(),
+            };
             blocks.sort_unstable_by(|a, b| b.size.cmp(&a.size).then_with(|| self.tree.name(a.item).cmp(self.tree.name(b.item))));
             Level { dir, blocks }
         };
@@ -115,9 +119,15 @@ impl App {
             Sort::Size => self.size(y).cmp(&self.size(x)),
             Sort::Frees => self.tree.frees(b).cmp(&self.tree.frees(a)),
             Sort::Items => self.item_count(y).cmp(&self.item_count(x)),
-            Sort::Date => y.mtime.cmp(&x.mtime),
+            Sort::Date => match &self.shelf {
+                Some(shelf) => shelf.deleted(b).cmp(shelf.deleted(a)),
+                None => y.mtime.cmp(&x.mtime),
+            },
         };
-        let by = by.then_with(|| self.tree.name(a).cmp(self.tree.name(b)));
+        let by = by.then_with(|| match &self.shelf {
+            Some(shelf) => shelf.names.get(&a).cmp(&shelf.names.get(&b)),
+            None => self.tree.name(a).cmp(self.tree.name(b)),
+        });
         let by = if reverse { by.reverse() } else { by };
         let first = if dirs_first { Reverse(x.is_dir()).cmp(&Reverse(y.is_dir())) } else { Ordering::Equal };
         first.then(by)

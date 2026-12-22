@@ -68,17 +68,19 @@ impl Session {
         self.key(KeyCode::Char('d'));
         self.show()
     }
-    /// Says yes, and skips what cannot go. `at_error` runs while trdu waits for that answer.
+    /// Says `delete`, and skips what cannot go. `at_error` runs while trdu waits for that answer.
     /// Returns the screen.
     fn yes(&mut self, at_error: &mut dyn FnMut()) -> String {
-        self.key(KeyCode::Right);
+        self.key(KeyCode::Char('y'));
         let Action::Delete(victims) = self.key(KeyCode::Enter) else { panic!("there was no question: {}", self.show()) };
         let out = Base::new(&self.app.tree).remove(&self.app.tree, &victims, &Default::default(), &mut |_, _| {
             at_error();
             Answer::Skip
         });
-        let seen = look::after_change(&self.app.tree, &[&out.gone[..], &out.missing].concat(), &[], 4);
-        self.app.deleted(&victims, out, seen, 0);
+        let gone = [&out.gone[..], &out.missing].concat();
+        let seen = look::after_change(&self.app.tree, &gone, &[], 4);
+        self.app.changed(&gone, Vec::new(), seen);
+        self.app.deleted(&victims, out, 0);
         self.victims = victims;
         self.show()
     }

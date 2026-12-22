@@ -531,6 +531,10 @@ impl Moved {
         self.bin.path.join(PARTS[1]).join(OsStr::from_bytes(note_name(self.name.as_bytes()).unwrap_or_default().to_bytes()))
     }
 
+    pub(crate) fn is_there(&self) -> bool {
+        std::fs::symlink_metadata(self.path()).is_ok()
+    }
+
     /// Moves it back to where it was, if nothing is there now.
     pub fn put_back(&self) -> io::Result<()> {
         let (files, info) = self.bin.open()?;

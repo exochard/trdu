@@ -13,7 +13,7 @@ const HELP: &str = "\
 Usage: trdu [options] [folder]
 
   -x, --one-file-system  do not enter other mounts
-  -r, --read-only        no delete; -rr: no shell either
+  -r, --read-only        no delete, no trash; -rr: no shell either
       --simple           only the essentials
       --advanced         every column and key; v switches
   -p, --plain            print a list and exit
