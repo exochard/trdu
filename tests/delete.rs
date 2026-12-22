@@ -6,16 +6,18 @@ mod common;
 use std::ffi::{CString, OsStr};
 use std::fs;
 use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
-use common::place_to_delete;
+use common::{place_to_delete, subvolume};
 use trdu::delete::{Answer, Base, Outcome, Progress, Victim};
 use trdu::look;
 use trdu::scan::{Options, scan, scan_at};
+use trdu::sys;
 use trdu::tree::Tree;
 
 /// A scan, and deletes from it.
@@ -94,8 +96,16 @@ fn mount(from: Option<&Path>, to: &Path) -> bool {
 }
 
 fn unmount(at: &Path) {
-    let at = CString::new(at.as_os_str().as_bytes()).unwrap();
-    assert_eq!(unsafe { libc::umount2(at.as_ptr(), 0) }, 0);
+    let path = CString::new(at.as_os_str().as_bytes()).unwrap();
+    // Busy for the moment in which another test looks at all mounts.
+    let done = (0..100).any(|_| {
+        let done = unsafe { libc::umount2(path.as_ptr(), 0) } == 0;
+        if !done {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        done
+    });
+    assert!(done, "cannot unmount {}: {}", at.display(), io::Error::last_os_error());
 }
 
 #[test]
@@ -345,8 +355,7 @@ fn a_stop_takes_hold_before_the_next_item() {
 fn a_nested_subvolume_is_refused() {
     let Some(r) = place_to_delete("subvolume") else { return };
     write(&r.join("a/file"));
-    let made = Command::new("btrfs").args(["subvolume", "create"]).arg(r.join("a/sub")).output();
-    if !made.is_ok_and(|o| o.status.success()) {
+    if !subvolume(&r.join("a/sub")) {
         assert!(std::env::var_os("TRDU_TEST_ALL").is_none(), "cannot make a subvolume");
         fs::remove_dir_all(r).unwrap();
         return;
@@ -764,8 +773,13 @@ fn odd_names_go_and_their_look_alikes_stay() {
 #[test]
 fn a_very_deep_tree() {
     let Some(r) = place_to_delete("deep") else { return };
-    let deep = "cd \"$0\" && mkdir a && cd a && n=$(printf 'd%.0s' {1..200}) && for i in {1..60}; do mkdir $n && cd $n || exit 1; done; echo x > end";
-    assert!(Command::new("bash").args(["-c", deep]).arg(&r).status().unwrap().success());
+    let mut at: OwnedFd = fs::File::open(&r).unwrap().into();
+    for name in std::iter::once("a".into()).chain(std::iter::repeat_n("d".repeat(200), 60)) {
+        let name = CString::new(name).unwrap();
+        assert_eq!(unsafe { libc::mkdirat(at.as_raw_fd(), name.as_ptr(), 0o700) }, 0);
+        at = sys::open_dir(at.as_raw_fd(), &name).unwrap();
+    }
+    assert_eq!(unsafe { libc::symlinkat(c"x".as_ptr(), at.as_raw_fd(), c"end".as_ptr()) }, 0);
     let s = Scanned::new(&r);
     assert!(s.went(&s.delete("a"), "a") && !r.join("a").exists());
     s.end();

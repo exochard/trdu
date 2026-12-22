@@ -342,11 +342,9 @@ fn the_last_copy_is_not_said_to_stay() {
         s.press("\x1b");
     }
 
-    let copy = std::process::Command::new("cp").arg("--reflink=always").arg(r.join("x")).arg(r.join("other/copy")).output().unwrap();
-    if !copy.status.success() {
+    if !common::reflink(&r.join("x"), &r.join("other/copy")) {
         return;
     }
-    fs::File::open(r.join("other/copy")).unwrap().sync_all().unwrap();
     new(&mut s);
     // Down to it: the other folder is as large, so either may be first.
     s.press("d");
@@ -447,7 +445,7 @@ fn what_a_subvolume_gives_back_is_said() {
         return;
     }
     let mut s = Screen::new("sub", false);
-    assert!(std::process::Command::new("btrfs").args(["subvolume", "create"]).arg(s.root.join("vol")).output().unwrap().status.success());
+    assert!(common::subvolume(&s.root.join("vol")));
     fs::write(s.root.join("vol/iso"), vec![7; 900 << 10]).unwrap();
     fs::File::open(s.root.join("vol/iso")).unwrap().sync_all().unwrap();
     s.app = App::new(scan(&s.root, &Options::default(), &Progress::default()).unwrap(), false);

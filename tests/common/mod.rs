@@ -1,6 +1,8 @@
 //! Where tests put their files.
 
-use std::fs;
+use std::fs::{self, File};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// True where nothing but `/sandbox` can be written, see `sandbox/enter`.
@@ -26,4 +28,32 @@ pub fn place_to_delete(name: &str) -> Option<PathBuf> {
     assert!(std::env::var_os("TRDU_TEST_ALL").is_none(), "tests that delete need sandbox/enter and bubblewrap");
     eprintln!("skipped: not in the sandbox");
     None
+}
+
+// The next two do without `btrfs` and `cp`. A test that starts a program lends it, for a moment,
+// all files that other tests have open, and those count as open then.
+
+/// A new btrfs subvolume. False on other filesystems.
+#[allow(dead_code)]
+pub fn subvolume(at: &Path) -> bool {
+    const BTRFS_IOC_SUBVOL_CREATE: u32 = 0x5000_940E;
+    #[repr(C)]
+    struct Args {
+        fd: i64,
+        name: [u8; 4088],
+    }
+    let mut args = Args { fd: 0, name: [0; 4088] };
+    let name = at.file_name().unwrap().as_bytes();
+    args.name[..name.len()].copy_from_slice(name);
+    let parent = File::open(at.parent().unwrap()).unwrap();
+    unsafe { libc::ioctl(parent.as_raw_fd(), BTRFS_IOC_SUBVOL_CREATE as _, &raw const args) == 0 }
+}
+
+/// A copy that shares all its data. False where the filesystem cannot do that.
+#[allow(dead_code)]
+pub fn reflink(from: &Path, to: &Path) -> bool {
+    let (from, to) = (File::open(from).unwrap(), File::create(to).unwrap());
+    let done = unsafe { libc::ioctl(to.as_raw_fd(), libc::FICLONE as _, from.as_raw_fd()) } == 0;
+    to.sync_all().unwrap();
+    done
 }
