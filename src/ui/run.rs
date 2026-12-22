@@ -3,11 +3,12 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use ratatui::DefaultTerminal;
+use ratatui::crossterm::cursor::position;
 use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::execute;
 use ratatui::style::{Color, Modifier, Style};
@@ -28,6 +29,8 @@ const TICK: Duration = Duration::from_millis(80);
 const GLANCE: Duration = Duration::from_millis(1);
 /// Keys of one paste or of a held key come closer together than this.
 const QUIET: Duration = Duration::from_millis(40);
+/// Longest wait for an answer of the terminal, which may be far away.
+const FAR: Duration = Duration::from_secs(2);
 
 /// Scans `path` and browses it until the user quits.
 ///
@@ -74,7 +77,7 @@ fn browse(terminal: &mut DefaultTerminal, path: &Path, opt: &Options, read_only:
         terminal.draw(|f| app.draw(f))?;
         // What was typed before the question could be read is no answer to it.
         if app.asked.get() && !asked {
-            typed_before()?;
+            typed_before(terminal)?;
         }
         asked = app.asked.get();
         if app.wants_about() && !pending(TICK)? {
@@ -160,14 +163,39 @@ fn pressed(mut wait: Duration) -> io::Result<Vec<KeyEvent>> {
 
 /// Takes every key that was on its way when a question appeared, until none comes any more. True
 /// if one of them means stop.
-fn typed_before() -> io::Result<bool> {
-    let mut stop = false;
+///
+/// The cursor is moved and the terminal asked where it is, right after the question was drawn.
+/// What comes before the answer was typed before the question could be seen. An answer that
+/// comes too late names the place of an earlier question.
+fn typed_before(terminal: &mut DefaultTerminal) -> io::Result<bool> {
+    static ASKED: AtomicU16 = AtomicU16::new(0);
+    let (start, size) = (Instant::now(), terminal.size()?);
+    let place = (ASKED.fetch_add(1, Ordering::Relaxed) % size.width.max(1), size.height.clamp(1, 2) - 1);
+    terminal.set_cursor_position(place)?;
+    while start.elapsed() < FAR && cursor()? != Some(place) {}
+    let (mut stop, mut wait) = (false, Duration::ZERO);
     loop {
-        let more = pressed(QUIET)?;
-        if more.is_empty() {
+        let keys = pressed(wait)?;
+        if keys.is_empty() && !wait.is_zero() {
             return Ok(stop);
         }
-        stop |= more.iter().any(stops);
+        stop |= keys.iter().any(stops);
+        wait = QUIET;
+    }
+}
+
+/// Where the terminal says the cursor is. `None` if it does not say.
+fn cursor() -> io::Result<Option<(u16, u16)>> {
+    let (tell, told) = mpsc::channel();
+    // crossterm keeps the keys that come before the answer. Its waiting never ends once the
+    // terminal is closed, so it does that on its own.
+    std::thread::spawn(move || tell.send(position().ok()));
+    loop {
+        match told.recv_timeout(TICK) {
+            Ok(place) => return Ok(place),
+            Err(mpsc::RecvTimeoutError::Timeout) => sys::wait_for_key(Duration::ZERO)?,
+            Err(_) => return Ok(None),
+        }
     }
 }
 
@@ -334,7 +362,7 @@ fn delete_shown(terminal: &mut DefaultTerminal, app: &mut App, victims: Vec<Vict
                     }
                 })?;
                 // What was typed before the question could be read is no answer, except a stop.
-                if asking.is_some() && visible && !before && typed_before()? {
+                if asking.is_some() && visible && !before && typed_before(terminal)? {
                     let _ = reply.send(Answer::Stop);
                     asking = None;
                 }

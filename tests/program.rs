@@ -10,7 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -20,6 +20,10 @@ struct Terminal {
     seen: Arc<Mutex<Vec<u8>>>,
     program: Child,
     closed: Arc<AtomicBool>,
+    /// How long an answer of the terminal takes, in milliseconds.
+    far: Arc<AtomicU64>,
+    /// Typed right before the next answer.
+    typed: Arc<Mutex<Vec<u8>>>,
     reader: Option<JoinHandle<()>>,
 }
 
@@ -56,18 +60,29 @@ impl Terminal {
         }
         let program = c.spawn().unwrap();
         let (seen, closed) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
-        let (mut from, to, stop) = (ours.try_clone().unwrap(), seen.clone(), closed.clone());
+        let (far, typed) = (Arc::new(AtomicU64::new(0)), Arc::new(Mutex::new(Vec::new())));
+        let (mut from, to, stop, wait, before) = (ours.try_clone().unwrap(), seen.clone(), closed.clone(), far.clone(), typed.clone());
         let reader = std::thread::spawn(move || {
-            let mut part = [0; 4096];
+            let (mut part, mut last) = ([0; 4096], String::new());
             let mut p = libc::pollfd { fd: from.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             while !stop.load(Ordering::Relaxed) {
                 if unsafe { libc::poll(&raw mut p, 1, 20) } > 0 {
                     let Ok(n @ 1..) = from.read(&mut part) else { break };
                     to.lock().unwrap().extend_from_slice(&part[..n]);
+                    // Where is the cursor? Where it was moved to last.
+                    last.push_str(&String::from_utf8_lossy(&part[..n]));
+                    while let Some((drawn, rest)) = last.split_once("\x1b[6n") {
+                        let place = drawn.rsplit("\x1b[").find_map(|code| code.strip_suffix('H')).unwrap().to_owned();
+                        last = format!("\x1b[{place}H{rest}");
+                        std::thread::sleep(Duration::from_millis(wait.load(Ordering::Relaxed)));
+                        let mut answer = std::mem::take(&mut *before.lock().unwrap());
+                        answer.extend(format!("\x1b[{place}R").bytes());
+                        let _ = from.write_all(&answer);
+                    }
                 }
             }
         });
-        Self { keys: Some(ours), seen, program, closed, reader: Some(reader) }
+        Self { keys: Some(ours), seen, program, closed, far, typed, reader: Some(reader) }
     }
     fn press(&mut self, keys: &str) {
         self.seen.lock().unwrap().clear();
@@ -148,7 +163,7 @@ fn an_error_waits_for_an_answer() {
         t.wait_for("second");
         t.press("jd");
         t.wait_for("yes");
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(150));
         t.press("l\r");
         t.wait_for("denied");
         // `y` may come before or after `shut`; after the question nothing moves.
@@ -254,6 +269,138 @@ fn a_long_paste_leaves_no_answer_behind() {
     t.press("\x1b[200~y\r\x1b[201~");
     std::thread::sleep(Duration::from_millis(200));
     assert!(r.join("scan/first/1").exists());
+    fs::remove_dir_all(r).unwrap();
+}
+
+/// The terminal is far away: what is typed there reaches the program after it has drawn the
+/// question, and before anybody could read it.
+#[test]
+fn keys_typed_before_a_far_terminal_shows_the_question_do_not_answer() {
+    let Some(r) = samples("far") else { return };
+    let mut t = Terminal::open(&[], &r.join("scan"), false);
+    t.wait_for("first");
+    t.far.store(500, Ordering::Relaxed);
+    t.press("d");
+    std::thread::sleep(Duration::from_millis(250));
+    t.keys.as_mut().unwrap().write_all(b"l\r").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(r.join("scan/first/1").exists(), "nobody saw the question");
+    // Now it is there, and the same keys answer it.
+    t.press("l\r");
+    t.wait_for("Deleted");
+    assert!(!r.join("scan/first").exists());
+    fs::remove_dir_all(r).unwrap();
+}
+
+/// An answer that takes too long is no answer to the next question.
+#[test]
+fn a_late_answer_does_not_count_for_the_next_question() {
+    let Some(r) = samples("late") else { return };
+    let mut t = Terminal::open(&[], &r.join("scan"), false);
+    t.wait_for("first");
+    t.far.store(2500, Ordering::Relaxed);
+    t.press("d");
+    std::thread::sleep(Duration::from_millis(2200));
+    t.press("n");
+    std::thread::sleep(Duration::from_millis(600));
+    t.far.store(500, Ordering::Relaxed);
+    t.press("d");
+    std::thread::sleep(Duration::from_millis(250));
+    t.press("l\r");
+    std::thread::sleep(Duration::from_millis(900));
+    assert!(r.join("scan/first/1").exists(), "nobody saw the question");
+    t.press("l\r");
+    t.wait_for("Deleted");
+    fs::remove_dir_all(r).unwrap();
+}
+
+/// A window that was too small for the question is made larger.
+#[test]
+fn a_question_that_comes_into_view_later_is_no_older_than_that() {
+    let Some(r) = samples("grown") else { return };
+    let mut t = Terminal::open(&[], &r.join("scan"), false);
+    t.wait_for("first");
+    t.resize(38, 30);
+    t.press("d");
+    std::thread::sleep(Duration::from_millis(200));
+    t.far.store(500, Ordering::Relaxed);
+    t.resize(100, 30);
+    t.press("l\r");
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(r.join("scan/first/1").exists(), "nobody saw the question");
+    t.press("l\r");
+    t.wait_for("Deleted");
+    fs::remove_dir_all(r).unwrap();
+}
+
+/// The question comes up in the middle of a paste or of an arrow key.
+#[test]
+fn what_the_question_cuts_in_two_is_no_answer() {
+    let Some(r) = samples("cut") else { return };
+    for (start, end) in [("d\x1b[200~hello", " world\r\x1b[201~"), ("d\x1b[", "B"), ("d\x1b[200~l\r", "l\r\x1b[201~l\r")] {
+        let mut t = Terminal::open(&[], &r.join("scan"), false);
+        t.wait_for("first");
+        t.far.store(100, Ordering::Relaxed);
+        t.typed.lock().unwrap().extend(end.bytes());
+        t.press(start);
+        t.wait_for("yes");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(r.join("scan/first/1").exists(), "{end:?}");
+        t.press("n");
+        std::thread::sleep(Duration::from_millis(100));
+        t.press("q");
+        assert!(t.ends(), "it does not hear any key after {end:?}");
+    }
+    fs::remove_dir_all(r).unwrap();
+}
+
+/// One that never answers is waited for a short time.
+#[test]
+fn a_terminal_that_does_not_answer_can_delete() {
+    let Some(r) = samples("mute") else { return };
+    let mut t = Terminal::open(&[], &r.join("scan"), false);
+    t.wait_for("first");
+    t.far.store(60_000, Ordering::Relaxed);
+    t.press("d");
+    std::thread::sleep(Duration::from_millis(2300));
+    t.keys.as_mut().unwrap().write_all(b"l\r").unwrap();
+    let start = Instant::now();
+    while r.join("scan/first").exists() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fs::remove_dir_all(r).unwrap();
+}
+
+/// A held key goes on while the question comes up. None of that is an answer.
+#[test]
+fn keys_that_keep_coming_do_not_answer() {
+    let Some(r) = samples("held") else { return };
+    let mut rounds = 0;
+    for _ in 0..30 {
+        if rounds == 3 {
+            break;
+        }
+        let mut t = Terminal::open(&[], &r.join("scan"), false);
+        t.wait_for("first");
+        t.press("d");
+        let (mut last, mut longest) = (Instant::now(), Duration::ZERO);
+        for key in "l\r".repeat(60).chars() {
+            t.keys.as_mut().unwrap().write_all(&[key as u8]).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+            longest = longest.max(last.elapsed());
+            last = Instant::now();
+        }
+        // On a busy machine this test can be held up itself, and then it proves nothing.
+        if longest < Duration::from_millis(30) {
+            rounds += 1;
+            assert!(r.join("scan/first/1").exists(), "{longest:?}");
+        } else if !r.join("scan/first").exists() {
+            fs::remove_dir_all(&r).unwrap();
+            samples("held");
+        }
+    }
+    assert!(rounds > 0, "this machine is too busy for this test");
     fs::remove_dir_all(r).unwrap();
 }
 
