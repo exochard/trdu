@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::collections::HashSet;
 use std::fs;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -71,6 +72,12 @@ impl Screen {
         let mut t = Terminal::new(TestBackend::new(width, height)).unwrap();
         t.draw(|f| self.app.draw(f)).unwrap();
         t.backend().to_string()
+    }
+    /// The answer that the question gives: what comes back, what does not, and the buttons.
+    fn answer(&mut self) -> Vec<String> {
+        let text = self.show(100, 40);
+        let lines = text.lines().map(|l| l.trim_matches('"').trim().to_owned());
+        lines.filter(|l| ["Frees  ", "Stays  ", "Open   ", "Locked ", "no"].iter().any(|w| l.starts_with(w))).collect()
     }
     /// Names listed, in order: what comes after the date.
     fn names(&mut self) -> Vec<String> {
@@ -256,8 +263,11 @@ fn every_window_draws_at_every_size() {
         if !keys.is_empty() {
             s.press(keys);
         }
-        for (w, h) in [(1, 1), (24, 8), (30, 8), (60, 12), (100, 24), (250, 70)] {
-            s.show(w, h);
+        for simple in [true, false] {
+            s.app.show_simple(simple);
+            for (w, h) in [(1, 1), (24, 8), (30, 8), (39, 9), (40, 11), (60, 12), (84, 27), (100, 28), (250, 70)] {
+                s.show(w, h);
+            }
         }
     }
 }
@@ -267,6 +277,13 @@ fn every_window_draws_at_every_size() {
 #[test]
 fn a_question_that_does_not_fit_cannot_be_answered() {
     let mut s = Screen::new("fit", false);
+    for simple in [true, false] {
+        s.app.show_simple(simple);
+        fits_or_is_not_answered(&mut s);
+    }
+}
+
+fn fits_or_is_not_answered(s: &mut Screen) {
     let (mut answered, mut refused) = (0, 0);
     for (width, height) in (1..=90).step_by(7).flat_map(|w| (1..=30).map(move |h| (w, h))) {
         s.show(width, height);
@@ -280,6 +297,56 @@ fn a_question_that_does_not_fit_cannot_be_answered() {
         s.app.key(KeyEvent::from(KeyCode::Esc));
     }
     assert!(answered > 100 && refused > 100, "{answered} {refused}");
+}
+
+/// Many items, and one with a very long name: what is not on the screen is counted, and without
+/// the buttons there is no answer.
+#[test]
+fn a_question_is_complete_at_every_size() {
+    let mut s = Screen::new("complete", false);
+    let r = s.root.clone();
+    fs::remove_dir_all(r.join("big")).unwrap();
+    let long = format!("{}-the-end", "0123456789".repeat(20));
+    fs::write(r.join(&long), vec![7; 900 << 10]).unwrap();
+    for n in 10..26 {
+        fs::write(r.join(format!("item-{n}")), vec![7; (200 + n) << 10]).unwrap();
+    }
+    s.app = App::new(scan(&r, &Options::default(), &Progress::default()).unwrap(), false);
+    // One item, and then the sixteen below it.
+    for many in [false, true] {
+        if many {
+            s.key(KeyCode::Home);
+            s.press("j                ");
+        }
+        for simple in [true, false] {
+            s.app.show_simple(simple);
+            let (mut answered, mut refused) = (0, 0);
+            for (width, height) in (36..=130).step_by(5).flat_map(|w| (6..=44).step_by(2).map(move |h| (w, h))) {
+                s.show(width, height);
+                s.send(KeyCode::Char('d'));
+                let text = s.show(width, height);
+                s.app.key(KeyEvent::from(KeyCode::Char('y')));
+                s.show(width, height);
+                let action = s.app.key(KeyEvent::from(KeyCode::Enter));
+                if !matches!(action, Action::Delete(_)) {
+                    s.app.key(KeyEvent::from(KeyCode::Esc));
+                    assert!(text.contains("Window too small"), "{width}x{height}\n{text}");
+                    refused += 1;
+                    continue;
+                }
+                answered += 1;
+                assert!(["Frees  ", "  no  ", "  yes  "].iter().all(|w| text.contains(w)), "{width}x{height}\n{text}");
+                if many {
+                    let more = text.split_once("and ").map_or(0, |(_, more)| more.split(' ').next().unwrap().parse().unwrap());
+                    assert_eq!(text.matches("item-").count() + more, 16, "{width}x{height}\n{text}");
+                } else {
+                    let body = text.lines().filter(|l| !l.contains("Delete ")).collect::<String>().replace("900.0 KiB", "");
+                    assert!(body.split(['"', ' ']).collect::<String>().contains(&long), "{width}x{height}\n{text}");
+                }
+            }
+            assert!(answered > 100 && refused > 20, "{answered} {refused}");
+        }
+    }
 }
 
 /// Two items never look the same in the question, however little room there is for them.
@@ -317,23 +384,27 @@ fn the_question_tells_items_apart() {
             s.press("  ");
             s.key(KeyCode::Left);
         }
-        for (width, height) in (40..=110).step_by(5).flat_map(|w| [12, 20, 40].map(|h| (w, h))) {
-            s.show(width, height);
-            s.press("d");
-            let text = s.show(width, height);
-            if text.contains("  yes  ") && !text.contains("and 1 more") {
-                let rows: Vec<&str> = text.lines().map(|l| l.trim_matches('"').trim()).collect();
-                let joined: String = rows.iter().flat_map(|l| l.split("  ").filter(|part| !part.contains("iB"))).map(str::trim).collect();
-                let end = |name: &str| name.rsplit(['/', '-']).next().unwrap().to_owned();
-                let whole = |name: &str| joined.contains(name.rsplit('/').next().unwrap()) || joined.contains(&format!("{}/", end(name)));
-                assert!(whole(a) && whole(b) || joined.contains("01-15") && joined.contains("02-15"), "{width}x{height} {a} {b}\n{text}");
-                looked += 1;
+        for simple in [true, false] {
+            s.app.show_simple(simple);
+            for (width, height) in (40..=110).step_by(5).flat_map(|w| [12, 20, 40].map(|h| (w, h))) {
+                s.show(width, height);
+                s.press("d");
+                let text = s.show(width, height);
+                if text.contains("  yes  ") && !text.contains("and 1 more") {
+                    let rows: Vec<&str> = text.lines().map(|l| l.trim_matches('"').trim()).collect();
+                    let joined: String = rows.iter().flat_map(|l| l.split("  ").filter(|part| !part.contains("iB"))).map(str::trim).collect();
+                    let end = |name: &str| name.rsplit(['/', '-']).next().unwrap().to_owned();
+                    let whole = |name: &str| joined.contains(name.rsplit('/').next().unwrap()) || joined.contains(&format!("{}/", end(name)));
+                    assert!(whole(a) && whole(b) || joined.contains("01-15") && joined.contains("02-15"), "{width}x{height} {a} {b}\n{text}");
+                    looked += 1;
+                }
+                s.press("\x1b");
             }
-            s.press("\x1b");
         }
+        s.app.show_simple(false);
         s.press("\x1b");
     }
-    assert!(looked > 100, "{looked}");
+    assert!(looked > 200, "{looked}");
 }
 
 /// Two names that differ only where a short window would cut them.
@@ -345,18 +416,26 @@ fn the_question_names_the_whole_file() {
         fs::write(s.root.join(n), vec![7; 700 << 10]).unwrap();
     }
     s.app = App::new(scan(&s.root, &Options::default(), &Progress::default()).unwrap(), false);
-    let mut seen = Vec::new();
-    for _ in names {
-        s.show(40, 20);
-        s.press("d");
-        let text = s.show(40, 20);
-        // Put together again from the lines it was cut into.
-        let joined: String = text.lines().map(|l| l.trim_matches('"').trim().split("  ").next().unwrap()).collect();
-        seen.push(names.iter().position(|n| joined.contains(n)).unwrap_or_else(|| panic!("{text}")));
-        s.press("\x1bj");
+    for simple in [false, true] {
+        s.app.show_simple(simple);
+        s.press("kk");
+        let mut seen = Vec::new();
+        for _ in names {
+            s.show(40, 20);
+            s.press("d");
+            let text = s.show(40, 20);
+            // Put together again from the lines it was cut into.
+            let part = |l: &str| {
+                let l = l.trim_matches('"').trim();
+                l.strip_prefix("700.0 KiB ").unwrap_or(l).trim().split("  ").next().unwrap().to_owned()
+            };
+            let joined: String = text.lines().map(part).collect();
+            seen.push(names.iter().position(|n| joined.contains(n)).unwrap_or_else(|| panic!("{text}")));
+            s.press("\x1bj");
+        }
+        seen.sort();
+        assert_eq!(seen, [0, 1]);
     }
-    seen.sort();
-    assert_eq!(seen, [0, 1]);
 }
 
 /// The other name or the other copy is gone by the time of the question.
@@ -510,7 +589,119 @@ fn what_a_subvolume_gives_back_is_said() {
     assert!(s.show(100, 24).contains("Deleted iso, 900.0 KiB freed"));
 }
 
-/// A scan goes on to other disks. What goes there makes no space on this one.
+/// The simple view hides columns and keys, never a part of the question.
+#[test]
+fn the_question_says_the_same_in_both_views() {
+    let mut s = Screen::new("same", false);
+    let r = s.root.clone();
+    for (n, kib) in [("one", 500), ("two", 400)] {
+        fs::write(r.join("big").join(n), vec![n.len() as u8; kib << 10]).unwrap();
+        fs::File::open(r.join("big").join(n)).unwrap().sync_all().unwrap();
+    }
+    fs::hard_link(r.join("big/one"), r.join("mid/also")).unwrap();
+    let _held = fs::File::open(r.join("big/two")).unwrap();
+    common::reflink(&r.join("big/a.log"), &r.join("mid/copy"));
+    s.app = App::new(scan(&r, &Options::default(), &Progress::default()).unwrap(), false);
+    // One item, two that share, and everything.
+    for keys in ["k", "  ", "*"] {
+        s.press(keys);
+        let mut answers = Vec::new();
+        for simple in [false, true] {
+            s.app.show_simple(simple);
+            s.press("d");
+            answers.push(s.answer());
+            let Action::Delete(victims) = s.press("y\n") else { panic!("not answered: {:?}", answers.last()) };
+            answers.last_mut().unwrap().push(format!("{:?}", victims.iter().map(|v| &v.path).collect::<Vec<_>>()));
+        }
+        assert_eq!(answers[0], answers[1], "{keys:?}");
+        assert!(answers[0].len() >= 3 && answers[0].iter().any(|l| l.starts_with("Open   400.0 KiB")), "{:?}", answers[0]);
+        s.app.show_simple(false);
+    }
+}
+
+/// Another view of the same list.
+#[test]
+fn switching_the_view_keeps_the_place() {
+    let mut s = Screen::new("switch", false);
+    let state = |s: &Screen| (s.app.selected().map(|i| s.app.tree.path(i)), s.app.tree.root.clone());
+    // Marks in the folder, and a selection further down in the order of the other view.
+    s.press("n j");
+    let (before, names) = (state(&s), s.names());
+    s.press("v");
+    assert_eq!(state(&s), before);
+    let text = s.show(100, 24);
+    assert!(text.contains("1 marked") && !text.contains("Modified"), "{text}");
+    s.press("v");
+    assert_eq!((state(&s), s.names()), (before, names), "by name again, as it was");
+
+    // In a folder, with a filter.
+    s.press("n");
+    s.press("s");
+    while !s.show(100, 24).contains("a.log") {
+        s.press("gg");
+        s.key(KeyCode::Home);
+        s.key(KeyCode::Right);
+    }
+    s.press("/log\n");
+    let before = state(&s);
+    s.press("v");
+    let text = s.show(100, 24);
+    assert!(text.contains("log, ") && text.contains("found") && text.contains("a.log") && !text.contains("b.txt"), "{text}");
+    assert_eq!(state(&s), before);
+}
+
+/// Files that start with a dot take space too. The other view may hide them, but not the one
+/// that is selected.
+#[test]
+fn the_simple_view_hides_no_file() {
+    let mut s = Screen::new("dot", false);
+    s.press("e");
+    assert!(!s.show(100, 24).contains(".hidden"));
+    s.press("v");
+    assert!(s.show(100, 24).contains(".hidden"));
+    s.press("v");
+    assert!(!s.show(100, 24).contains(".hidden"), "hidden again");
+    s.press("vjj");
+    assert!(s.app.tree.name(s.app.selected().unwrap()) == ".hidden");
+    s.press("v");
+    assert!(s.app.tree.name(s.app.selected().unwrap()) == ".hidden");
+}
+
+/// Keys of what the simple view does not show change nothing there, unseen.
+#[test]
+fn keys_of_the_other_view_say_so() {
+    let mut s = Screen::new("keys", false);
+    s.press("v");
+    // Without the line at the top: other programs change the free space.
+    let list = |s: &mut Screen| s.show(100, 24).split_once('\n').unwrap().1.to_owned();
+    let before = list(&mut s);
+    for key in "iDfnsFCMtagucmeb*".chars() {
+        assert!(matches!(s.press(&key.to_string()), Action::None), "{key}");
+        assert!(s.show(100, 24).contains("v advanced"), "{key}");
+        s.press("k");
+        assert_eq!(list(&mut s), before, "{key}");
+    }
+}
+
+#[test]
+fn a_simple_block_is_as_long_as_its_size_and_red_when_it_goes() {
+    let mut s = Screen::new("block", false);
+    s.press("v ");
+    let mut t = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    t.draw(|f| s.app.draw(f)).unwrap();
+    let buf = t.backend().buffer();
+    let painted = |name: &str, colors: &[u8]| {
+        let y = (0..24).find(|y| (0..100).map(|x| buf[(x, *y)].symbol()).collect::<String>().contains(name)).unwrap();
+        (0..100).filter(|x| colors.iter().any(|c| buf[(*x, y)].bg == Color::Indexed(*c))).count()
+    };
+    let whole = painted("big/", &[160]);
+    assert!(whole > 50, "{whole}");
+    assert_eq!(painted("mid/", &[220]), (whole as f64 * 80. / 600.).round() as usize);
+    assert_eq!(painted(".hidden", &[250]), (whole as f64 * 50. / 600.).round() as usize);
+}
+
+/// A scan goes on to other disks. The free space is that of the disk on the screen, and what goes
+/// on another one makes no space there.
 #[test]
 fn free_space_is_that_of_the_same_disk() {
     let Some(r) = common::place_to_delete("screen-disks") else { return };
@@ -531,14 +722,147 @@ fn free_space_is_that_of_the_same_disk() {
     let tree = scan(&scanned, &Options { threads: 4, ..Options::default() }, &Progress::default()).unwrap();
     let mut s = Screen { app: App::new(tree, false), root: PathBuf::new(), size: (100, 24) };
     let line = |s: &mut Screen| s.show(100, 24).lines().next().unwrap().to_owned();
+    assert!(line(&mut s).contains("MiB free"));
+    s.app.show_simple(true);
+    assert!(line(&mut s).contains("MiB free"));
     s.key(KeyCode::Right);
+    assert!(line(&mut s).contains("iB free") && !line(&mut s).contains("MiB free"), "{}", line(&mut s));
     s.press(" ");
+    assert!(line(&mut s).ends_with("after \""), "{}", line(&mut s));
+    s.app.show_simple(false);
+    assert!(line(&mut s).contains("MiB free") && !line(&mut s).contains("after"), "{}", line(&mut s));
+    s.app.show_simple(true);
+    s.key(KeyCode::Left);
     assert!(line(&mut s).contains("MiB free") && !line(&mut s).contains("after"), "{}", line(&mut s));
     s.press("d");
     let text = s.show(100, 24);
-    assert!(text.contains("Frees  1.0 GiB") && !text.contains("after"), "{text}");
+    assert!(text.contains("Delete disk/big?") && text.contains("Frees  1.0 GiB") && !text.contains("after"), "{text}");
     drop(s);
     common::unmount(&scanned.join("disk"));
     common::unmount(&scanned);
     fs::remove_dir_all(r).unwrap();
+}
+
+/// What the simple view paints says the same as its numbers.
+#[test]
+fn simple_shades_are_what_comes_back() {
+    let mut s = Screen::new("shades", false);
+    let r = s.root.clone();
+    fs::remove_dir_all(r.join("big")).unwrap();
+    for n in ["one", "two"] {
+        fs::create_dir(r.join(n)).unwrap();
+    }
+    fs::write(r.join("one/x"), vec![7; 900 << 10]).unwrap();
+    fs::File::open(r.join("one/x")).unwrap().sync_all().unwrap();
+    fs::hard_link(r.join("one/x"), r.join("two/y")).unwrap();
+    s.app = App::new(scan(&r, &Options::default(), &Progress::default()).unwrap(), false);
+    s.app.show_simple(true);
+    let grounds = |s: &mut Screen, name: &str| {
+        let mut t = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        t.draw(|f| s.app.draw(f)).unwrap();
+        let buf = t.backend().buffer();
+        let row = |y: u16| (0..100).map(|x| buf[(x, y)].symbol().to_owned()).collect::<String>();
+        let y = (2..23).find(|y| row(*y).contains(name)).unwrap();
+        (row(y), (38..99).map(|x| buf[(x, y)].bg).collect::<HashSet<_>>())
+    };
+    let only = |color: u8| HashSet::from([Color::Indexed(color)]);
+
+    // All of it stays with the other name.
+    for (name, color) in [("one/", 94), ("two/", 238)] {
+        let (row, ground) = grounds(&mut s, name);
+        assert!(row.contains(" 0 B ") && row.contains(&format!("{name}  shared")), "{row}");
+        assert_eq!(ground, only(color), "{name}");
+    }
+    // The selection does not go on behind a block, where its ground would say that data stays.
+    s.press("jj");
+    let (row, ground) = grounds(&mut s, "mid/");
+    assert!(!row.contains("shared"));
+    assert_eq!(ground, HashSet::from([Color::Reset, Color::Indexed(220)]));
+
+    // One of two names frees nothing, both free everything. Their rows still say why.
+    s.press("kkd");
+    assert_eq!(grounds(&mut s, "one/  ").1, only(52));
+    s.press("\x1b  d");
+    let text = s.show(100, 24);
+    assert!(text.contains("Frees  900.0 KiB"), "{text}");
+    let (row, ground) = grounds(&mut s, "two/");
+    assert!(row.contains(" 0 B ") && row.contains("two/  shared"), "{row}");
+    assert_eq!(ground, only(88), "it does not stay");
+    s.press("\x1b");
+    assert_eq!(grounds(&mut s, "two/").1, only(88));
+    // The smallest file has no block of its own length, but a cell that says it is marked.
+    s.press("\x1b");
+    s.key(KeyCode::End);
+    s.press(" ");
+    let (row, ground) = grounds(&mut s, "z ");
+    assert!(row.starts_with('*'), "{row}");
+    assert_eq!(ground, only(160).into_iter().chain([Color::Reset]).collect());
+}
+
+/// With several items, each row knows what is locked in it and what stays with files outside.
+#[test]
+fn every_row_of_the_question_is_true() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut s = Screen::new("rows", false);
+    let r = s.root.clone();
+    fs::remove_dir_all(r.join("big")).unwrap();
+    for (name, kib) in [("copy-1", 900), ("kept-1", 800), ("lock/x", 700), ("free", 600)] {
+        fs::create_dir_all(r.join(name).parent().unwrap()).unwrap();
+        fs::write(r.join(name), vec![7; kib << 10]).unwrap();
+        fs::File::open(r.join(name)).unwrap().sync_all().unwrap();
+    }
+    fs::hard_link(r.join("copy-1"), r.join("copy-2")).unwrap();
+    fs::hard_link(r.join("kept-1"), r.join("mid/kept-2")).unwrap();
+    fs::set_permissions(r.join("lock"), fs::Permissions::from_mode(0o500)).unwrap();
+    s.app = App::new(scan(&r, &Options::default(), &Progress::default()).unwrap(), false);
+    s.app.show_simple(true);
+    // copy-1, copy-2, mid with kept-2, kept-1, lock, free
+    while s.app.tree.name(s.app.selected().unwrap()) != "mid" {
+        s.press(" ");
+    }
+    s.press("j   d");
+    let mut t = Terminal::new(TestBackend::new(100, 40)).unwrap();
+    t.draw(|f| s.app.draw(f)).unwrap();
+    fs::set_permissions(r.join("lock"), fs::Permissions::from_mode(0o700)).unwrap();
+    let buf = t.backend().buffer();
+    let row = |y: u16| (0..100).map(|x| buf[(x, y)].symbol().to_owned()).collect::<String>();
+    let rows: String = (0..40).map(|y| row(y) + "\n").collect();
+    // Comes back, may come back with the others, stays.
+    for (name, frees, color) in [("copy-1", " 0 B ", 88), ("copy-2", " 0 B ", 88), ("kept-1", " 0 B ", 52), ("lock/", " 0 B ", 52), ("free", " 600.0 KiB ", 160)] {
+        let y = (4..40).find(|y| row(*y).contains(&format!(" {name}"))).unwrap_or_else(|| panic!("{name}\n{rows}"));
+        assert!(row(y)[13..].contains(frees), "{name}\n{rows}");
+        assert_eq!(buf[(38, y)].bg, Color::Indexed(color), "{name}\n{rows}");
+    }
+    assert!(rows.contains("Frees  1.5 MiB") && rows.contains("Stays  800.0 KiB") && rows.contains("Locked 700.0 KiB"), "{rows}");
+}
+
+/// The selection stays on a file in a hidden folder, and in a list that is cut.
+#[test]
+fn switching_the_view_keeps_the_file_in_a_flat_list() {
+    let mut s = Screen::new("flat-view", false);
+    let r = s.root.clone();
+    fs::create_dir(r.join(".cache")).unwrap();
+    fs::write(r.join(".cache/huge"), vec![7; 900 << 10]).unwrap();
+    s.app = App::new(scan(&r, &Options::default(), &Progress::default()).unwrap(), false);
+    let at = |s: &Screen| s.app.tree.path(s.app.selected().unwrap());
+    s.press("ef");
+    assert!(!s.show(100, 24).contains("huge"));
+    s.press("v");
+    s.key(KeyCode::Home);
+    assert_eq!(at(&s), Path::new(".cache/huge"));
+    s.press("v");
+    assert_eq!(at(&s), Path::new(".cache/huge"));
+
+    // Of more files than a flat list has, sorted by name the largest is not among them.
+    let many = r.join("many");
+    fs::create_dir(&many).unwrap();
+    (0..10_001).for_each(|n| fs::write(many.join(format!("a{n:05}")), "x").unwrap());
+    fs::write(many.join("zzz"), vec![7; 1 << 20]).unwrap();
+    s.app = App::new(scan(&many, &Options::default(), &Progress::default()).unwrap(), false);
+    s.press("nfv");
+    s.key(KeyCode::Home);
+    assert_eq!(at(&s), Path::new("zzz"));
+    s.press("v");
+    assert_eq!(at(&s), Path::new("zzz"));
+    assert!(s.show(100, 24).contains("zzz"));
 }

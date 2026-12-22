@@ -182,6 +182,13 @@ fn some_rounds(numbers: std::ops::Range<u64>) {
         }).collect();
         let items: Vec<Item> = victims.iter().map(|v| v.item).collect();
         let sum = tree.together(&items);
+        // What goes of one of them with the others is what the sum loses without it. Who keeps
+        // compressed data is not always known for a part of it.
+        for (i, each) in items.iter().zip(tree.each(&items, &items)) {
+            let less = tree.together(&items.iter().copied().filter(|other| other != i).collect::<Vec<_>>());
+            let own = (sum.frees + sum.maybe).saturating_sub(less.frees + less.maybe);
+            assert!(each == own || packed && each > own, "round {round}: {each} {own}");
+        }
         let listed: BTreeSet<PathBuf> = (0..tree.dirs.len() as u32).flat_map(|d| tree.children(d).map(|(i, _)| root.join(tree.path(i))).collect::<Vec<_>>()).collect();
         let (goes, stays): (Vec<PathBuf>, Vec<PathBuf>) = w.files().into_iter().partition(|p| listed.contains(p) && victims.iter().any(|v| p.starts_with(root.join(&v.path))));
         let asked = blocks(&goes);

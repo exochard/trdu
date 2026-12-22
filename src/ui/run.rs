@@ -34,8 +34,9 @@ const FAR: Duration = Duration::from_secs(2);
 
 /// Scans `path` and browses it until the user quits.
 ///
-/// Read-only once is without deleting, twice also without a shell.
-pub fn run(path: &Path, opt: &Options, read_only: u8) -> io::Result<()> {
+/// Read-only once is without deleting, twice also without a shell. Without `simple` the view is
+/// the one used last, and at first the simple one.
+pub fn run(path: &Path, opt: &Options, read_only: u8, simple: Option<bool>) -> io::Result<()> {
     let mut terminal = open_terminal()?;
     // After a crash too.
     let hook = std::panic::take_hook();
@@ -43,7 +44,7 @@ pub fn run(path: &Path, opt: &Options, read_only: u8) -> io::Result<()> {
         let _ = execute!(io::stdout(), DisableBracketedPaste);
         hook(info);
     }));
-    let result = browse(&mut terminal, path, opt, read_only);
+    let result = browse(&mut terminal, path, opt, read_only, simple);
     // The terminal may be gone, which is no reason to crash.
     let _ = close_terminal();
     if result.is_err() {
@@ -69,9 +70,26 @@ fn close_terminal() -> io::Result<()> {
     ratatui::try_restore().and(marked)
 }
 
-fn browse(terminal: &mut DefaultTerminal, path: &Path, opt: &Options, read_only: u8) -> io::Result<()> {
+/// Where the view used last is kept.
+fn view_file() -> Option<PathBuf> {
+    let folder = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
+    let state = folder("XDG_STATE_HOME").or_else(|| Some(folder("HOME")?.join(".local/state")))?;
+    Some(state.join("trdu/view"))
+}
+
+/// Without a place for it the next start is simple again, which is no reason to complain.
+fn remember(simple: bool) {
+    if let Some(file) = view_file() {
+        let _ = std::fs::create_dir_all(file.parent().unwrap_or(&file));
+        let _ = std::fs::write(file, if simple { "simple\n" } else { "advanced\n" });
+    }
+}
+
+fn browse(terminal: &mut DefaultTerminal, path: &Path, opt: &Options, read_only: u8, simple: Option<bool>) -> io::Result<()> {
     let mut app = App::new(work_shown(terminal, None, path, |p| scan(path, opt, p))?, read_only > 0);
     app.shell = read_only < 2;
+    let last = || view_file().and_then(|file| std::fs::read_to_string(file).ok());
+    app.show_simple(simple.unwrap_or_else(|| last().is_none_or(|view| view.trim() != "advanced")));
     let mut asked = false;
     loop {
         terminal.draw(|f| app.draw(f))?;
@@ -91,7 +109,14 @@ fn browse(terminal: &mut DefaultTerminal, path: &Path, opt: &Options, read_only:
             }
         }
         let action = match event::read()? {
-            Event::Key(k) if k.kind != KeyEventKind::Release => app.key(k),
+            Event::Key(k) if k.kind != KeyEventKind::Release => {
+                let before = app.simple;
+                let action = app.key(k);
+                if app.simple != before {
+                    remember(app.simple);
+                }
+                action
+            }
             Event::Paste(text) => {
                 app.paste(&text);
                 Action::None

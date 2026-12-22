@@ -139,6 +139,15 @@ pub fn keep_start(s: &str, columns: usize) -> String {
     format!("{}…", &s[..fitting(s, columns.saturating_sub(1))])
 }
 
+/// Shortens a name in the middle, because files next to each other often start or end the same.
+pub fn keep_both(s: &str, columns: usize) -> String {
+    if width(s) <= columns {
+        return s.to_owned();
+    }
+    let end = keep_end(s, columns / 3);
+    format!("{}{end}", &s[..fitting(s, columns.saturating_sub(width(&end)))])
+}
+
 /// How many bytes from the start fit in this many columns.
 fn fitting(s: &str, mut columns: usize) -> usize {
     let fits = |part: &(usize, &str)| columns.checked_sub(width(part.1)).map(|left| columns = left).is_some();
@@ -265,12 +274,14 @@ mod tests {
         // A line break, and a name that has the sign for it written out.
         assert_ne!(name(OsStr::new("a\nb")), name(OsStr::new("a\\u{a}b")));
         assert_eq!((keep_end("abcdef", 4), keep_end("abc", 3)), ("…def".into(), "abc".into()));
+        assert_eq!((keep_both("page-0451.tif", 12), keep_both("abc", 3)), ("page-045…tif".into(), "abc".into()));
+        assert!((1..90).all(|w| width(&keep_both(&umbrellas, w)) <= w));
         // Two letters that are one column together are drawn on two.
         assert_eq!((width("لا"), wrap("لالا.mov", 4)), (2, vec!["لالا".to_owned(), ".mov".to_owned()]));
         // A folder keeps its name too.
         assert_eq!(keep_ends("projects-from-the-old-laptop/photos-original/", 24), "…laptop/photos-original/");
         let alike = ["backup-of-database-2024-01-15.tar.gz", "backup-of-database-2024-02-15.tar.gz", "other"].map(String::from);
-        let shown = in_full(&alike, 23, |name, columns| if width(name) > columns { keep_start(name, columns) } else { name.to_owned() });
+        let shown = in_full(&alike, 23, keep_both);
         assert_eq!(shown[2], ["other"]);
         assert_eq!((shown[0].concat(), shown[1].concat()), (alike[0].clone(), alike[1].clone()));
     }

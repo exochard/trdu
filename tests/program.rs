@@ -47,6 +47,7 @@ impl Terminal {
         let (ours, theirs) = unsafe { (File::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
         let mut c = Command::new(env!("CARGO_BIN_EXE_trdu"));
         c.args(args).arg(folder).env("TERM", "xterm-256color").env("SHELL", "/bin/true");
+        c.env("XDG_STATE_HOME", folder.with_file_name("state"));
         c.stdin(Stdio::from(theirs.try_clone().unwrap())).stdout(Stdio::from(theirs.try_clone().unwrap())).stderr(Stdio::from(theirs));
         unsafe {
             c.pre_exec(move || {
@@ -130,292 +131,339 @@ fn samples(name: &str) -> Option<PathBuf> {
     Some(r)
 }
 
+/// Runs a test in both views, each with its own samples.
+fn in_both_views(name: &str, test: impl Fn(&str, &Path) + Sync) {
+    let run = |view| {
+        let Some(r) = samples(&format!("{name}{view}")) else { return };
+        test(view, &r);
+        fs::remove_dir_all(r).unwrap();
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| run("--simple"));
+        run("--advanced");
+    });
+}
+
 #[test]
 fn keys_delete_one_item_after_a_yes() {
-    let Some(r) = samples("keys") else { return };
-    let mut t = Terminal::open(&[], &r.join("scan"), false);
-    t.wait_for("first");
-    t.press("d");
-    t.wait_for("yes");
-    // Sooner it would count as typed before the question.
-    std::thread::sleep(Duration::from_millis(100));
-    t.press("\r");
-    std::thread::sleep(Duration::from_millis(50));
-    t.press("d");
-    t.wait_for("yes");
-    assert!(r.join("scan/first/1").exists(), "no is chosen at first");
-    std::thread::sleep(Duration::from_millis(100));
-    t.press("l\r");
-    t.wait_for("Deleted");
-    assert!(!r.join("scan/first").exists() && r.join("scan/second/y").exists() && r.join("scan/third").exists());
-    t.press("q");
-    assert!(t.ends());
-    fs::remove_dir_all(r).unwrap();
+    in_both_views("keys", |view, r| {
+        let mut t = Terminal::open(&[view], &r.join("scan"), false);
+        t.wait_for("first");
+        t.press("d");
+        t.wait_for("yes");
+        // Sooner it would count as typed before the question.
+        std::thread::sleep(Duration::from_millis(100));
+        t.press("\r");
+        std::thread::sleep(Duration::from_millis(50));
+        t.press("d");
+        t.wait_for("yes");
+        assert!(r.join("scan/first/1").exists(), "no is chosen at first");
+        std::thread::sleep(Duration::from_millis(100));
+        t.press("l\r");
+        t.wait_for("Deleted");
+        assert!(!r.join("scan/first").exists() && r.join("scan/second/y").exists() && r.join("scan/third").exists());
+        t.press("q");
+        assert!(t.ends());
+    });
 }
 
 #[test]
 fn an_error_waits_for_an_answer() {
-    let Some(r) = samples("error") else { return };
-    let (shut, y) = (r.join("scan/second/shut"), r.join("scan/second/y"));
-    fs::set_permissions(&shut, fs::Permissions::from_mode(0o500)).unwrap();
-    for (keys, y_stays) in [("\r", None), ("l\r", Some(false))] {
-        let mut t = Terminal::open(&[], &r.join("scan"), false);
-        t.wait_for("second");
-        t.press("jd");
-        t.wait_for("yes");
-        std::thread::sleep(Duration::from_millis(150));
-        t.press("l\r");
-        t.wait_for("denied");
-        // `y` may come before or after `shut`; after the question nothing moves.
-        let y_was_there = y.exists();
-        std::thread::sleep(Duration::from_millis(100));
-        // Too small for the choices: only stop is left, so these keys do nothing.
-        t.resize(20, 30);
-        t.press("ll\r");
-        std::thread::sleep(Duration::from_millis(100));
-        t.resize(100, 30);
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(y.exists(), y_was_there, "it goes on while the question is open");
-        t.press(keys);
-        t.wait_for("eleted");
-        assert!(shut.join("x").exists());
-        assert_eq!(y.exists(), y_stays.unwrap_or(y_was_there), "{keys:?}");
-        t.press("q");
-        assert!(t.ends());
-    }
-    fs::set_permissions(&shut, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::remove_dir_all(r).unwrap();
+    in_both_views("error", |view, r| {
+        let (shut, y) = (r.join("scan/second/shut"), r.join("scan/second/y"));
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o500)).unwrap();
+        for (keys, y_stays) in [("\r", None), ("l\r", Some(false))] {
+            let mut t = Terminal::open(&[view], &r.join("scan"), false);
+            t.wait_for("second");
+            t.press("jd");
+            t.wait_for("yes");
+            std::thread::sleep(Duration::from_millis(150));
+            t.press("l\r");
+            t.wait_for("denied");
+            // `y` may come before or after `shut`; after the question nothing moves.
+            let y_was_there = y.exists();
+            std::thread::sleep(Duration::from_millis(100));
+            // Too small for the choices: only stop is left, so these keys do nothing.
+            t.resize(20, 30);
+            t.press("ll\r");
+            std::thread::sleep(Duration::from_millis(100));
+            t.resize(100, 30);
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(y.exists(), y_was_there, "it goes on while the question is open");
+            t.press(keys);
+            t.wait_for("eleted");
+            assert!(shut.join("x").exists());
+            assert_eq!(y.exists(), y_stays.unwrap_or(y_was_there), "{keys:?}");
+            t.press("q");
+            assert!(t.ends());
+        }
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o700)).unwrap();
+    });
 }
 
 #[test]
 fn read_only_deletes_nothing() {
-    let Some(r) = samples("readonly") else { return };
-    for args in [&["-r"][..], &["-rr"], &["-r", "-r"]] {
-        let mut t = Terminal::open(args, &r.join("scan"), false);
-        t.wait_for("first");
-        t.press("d");
-        t.wait_for("Read-only");
-        t.press("y\rl\r");
-        t.press("q");
-        assert!(t.ends() && r.join("scan/first/1").exists());
-    }
-    fs::remove_dir_all(r).unwrap();
+    in_both_views("readonly", |view, r| {
+        for args in [&[view, "-r"][..], &[view, "-rr"], &["-r", view, "-r"]] {
+            let mut t = Terminal::open(args, &r.join("scan"), false);
+            t.wait_for("first");
+            t.press("d");
+            t.wait_for("Read-only");
+            t.press("y\rl\r");
+            t.press("q");
+            assert!(t.ends() && r.join("scan/first/1").exists());
+        }
+    });
 }
 
 /// Closing the terminal ends the program, also one started to ignore that.
 #[test]
 fn a_closed_terminal_ends_it() {
-    let Some(r) = samples("closed") else { return };
-    for deaf in [false, true] {
-        let mut t = Terminal::open(&[], &r.join("scan"), deaf);
-        t.wait_for("first");
-        t.press("d");
-        t.wait_for("yes");
-        t.hang_up();
-        assert!(t.ends(), "deaf: {deaf}");
-        let signal = t.program.wait().unwrap().signal();
-        assert_eq!(signal, if deaf { None } else { Some(libc::SIGHUP) }, "it must not crash");
-        assert!(r.join("scan/first/1").exists());
-    }
-    fs::remove_dir_all(r).unwrap();
+    in_both_views("closed", |view, r| {
+        for deaf in [false, true] {
+            let mut t = Terminal::open(&[view], &r.join("scan"), deaf);
+            t.wait_for("first");
+            t.press("d");
+            t.wait_for("yes");
+            t.hang_up();
+            assert!(t.ends(), "deaf: {deaf}");
+            let signal = t.program.wait().unwrap().signal();
+            assert_eq!(signal, if deaf { None } else { Some(libc::SIGHUP) }, "it must not crash");
+            assert!(r.join("scan/first/1").exists());
+        }
+    });
 }
 
 /// Keys that were on their way before the question came do not answer it, and the keys
 /// that move in the list do not move to `yes`.
 #[test]
 fn free_space_is_kept_up_to_date() {
-    let Some(r) = samples("space") else { return };
-    // What earlier tests deleted comes back before, not during this one.
-    let folder = File::open(&r).unwrap();
-    assert_eq!(unsafe { libc::syncfs(folder.as_raw_fd()) }, 0);
-    let mut t = Terminal::open(&["-r"], &r.join("scan"), false);
-    t.wait_for("first");
-    std::thread::sleep(Duration::from_millis(300));
-    t.press("");
-    // Enough to change the number wherever the unit is GiB, without writing any of it.
-    let big = File::create(r.join("outside/big")).unwrap();
-    assert_eq!(unsafe { libc::posix_fallocate(big.as_raw_fd(), 0, 1 << 30) }, 0);
-    assert_eq!(unsafe { libc::syncfs(big.as_raw_fd()) }, 0);
-    let start = Instant::now();
-    while t.seen.lock().unwrap().is_empty() {
-        assert!(start.elapsed() < Duration::from_secs(5), "nothing was drawn");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    drop(t);
-    fs::remove_dir_all(r).unwrap();
+    in_both_views("space", |view, r| {
+        // What earlier tests deleted comes back before, not during this one.
+        let folder = File::open(r).unwrap();
+        assert_eq!(unsafe { libc::syncfs(folder.as_raw_fd()) }, 0);
+        let mut t = Terminal::open(&[view, "-r"], &r.join("scan"), false);
+        t.wait_for("first");
+        std::thread::sleep(Duration::from_millis(300));
+        t.press("");
+        let big = File::create(r.join("outside/big")).unwrap();
+        // Enough to change the number wherever the unit is GiB, without writing any of it. More
+        // than once, because another test can give back as much in the same second.
+        let drawn = (0..6).any(|gib| {
+            assert_eq!(unsafe { libc::posix_fallocate(big.as_raw_fd(), gib << 30, 1 << 30) }, 0);
+            assert_eq!(unsafe { libc::syncfs(big.as_raw_fd()) }, 0);
+            (0..100).any(|_| {
+                std::thread::sleep(Duration::from_millis(20));
+                !t.seen.lock().unwrap().is_empty()
+            })
+        });
+        assert!(drawn, "nothing was drawn");
+        drop(t);
+    });
 }
 
 #[test]
 fn a_long_paste_leaves_no_answer_behind() {
-    let Some(r) = samples("paste") else { return };
-    let kib = "x".repeat(1100);
-    for (paste, key) in [(format!("d{kib}y\r"), "n"), (format!("d{kib}{kib}{kib}{kib}{kib}l\r"), "j"), (format!("d\x1b[200~{kib}y\r\x1b[201~"), "\r")] {
-        let mut t = Terminal::open(&[], &r.join("scan"), false);
-        t.wait_for("\x1b[?2004h");
+    in_both_views("paste", |view, r| {
+        let kib = "x".repeat(1100);
+        for (paste, key) in [(format!("d{kib}y\r"), "n"), (format!("d{kib}{kib}{kib}{kib}{kib}l\r"), "j"), (format!("d\x1b[200~{kib}y\r\x1b[201~"), "\r")] {
+            let mut t = Terminal::open(&[view], &r.join("scan"), false);
+            t.wait_for("\x1b[?2004h");
+            t.wait_for("first");
+            t.press(&paste);
+            t.wait_for("yes");
+            std::thread::sleep(Duration::from_millis(200));
+            t.press(key);
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(r.join("scan/first/1").exists() && r.join("scan/second/y").exists(), "{key:?}");
+        }
+        // Pasted while the question is open: still no answer.
+        let mut t = Terminal::open(&[view], &r.join("scan"), false);
         t.wait_for("first");
-        t.press(&paste);
+        t.press("d");
         t.wait_for("yes");
+        std::thread::sleep(Duration::from_millis(100));
+        t.press("\x1b[200~y\r\x1b[201~");
         std::thread::sleep(Duration::from_millis(200));
-        t.press(key);
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(r.join("scan/first/1").exists() && r.join("scan/second/y").exists(), "{key:?}");
-    }
-    // Pasted while the question is open: still no answer.
-    let mut t = Terminal::open(&[], &r.join("scan"), false);
-    t.wait_for("first");
-    t.press("d");
-    t.wait_for("yes");
-    std::thread::sleep(Duration::from_millis(100));
-    t.press("\x1b[200~y\r\x1b[201~");
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(r.join("scan/first/1").exists());
-    fs::remove_dir_all(r).unwrap();
+        assert!(r.join("scan/first/1").exists());
+    });
 }
 
 /// The terminal is far away: what is typed there reaches the program after it has drawn the
 /// question, and before anybody could read it.
 #[test]
 fn keys_typed_before_a_far_terminal_shows_the_question_do_not_answer() {
-    let Some(r) = samples("far") else { return };
-    let mut t = Terminal::open(&[], &r.join("scan"), false);
-    t.wait_for("first");
-    t.far.store(500, Ordering::Relaxed);
-    t.press("d");
-    std::thread::sleep(Duration::from_millis(250));
-    t.keys.as_mut().unwrap().write_all(b"l\r").unwrap();
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(r.join("scan/first/1").exists(), "nobody saw the question");
-    // Now it is there, and the same keys answer it.
-    t.press("l\r");
-    t.wait_for("Deleted");
-    assert!(!r.join("scan/first").exists());
-    fs::remove_dir_all(r).unwrap();
+    in_both_views("far", |view, r| {
+        let mut t = Terminal::open(&[view], &r.join("scan"), false);
+        t.wait_for("first");
+        t.far.store(500, Ordering::Relaxed);
+        t.press("d");
+        std::thread::sleep(Duration::from_millis(250));
+        t.keys.as_mut().unwrap().write_all(b"l\r").unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(r.join("scan/first/1").exists(), "nobody saw the question");
+        // Now it is there, and the same keys answer it.
+        t.press("l\r");
+        t.wait_for("Deleted");
+        assert!(!r.join("scan/first").exists());
+    });
 }
 
 /// An answer that takes too long is no answer to the next question.
 #[test]
 fn a_late_answer_does_not_count_for_the_next_question() {
-    let Some(r) = samples("late") else { return };
-    let mut t = Terminal::open(&[], &r.join("scan"), false);
-    t.wait_for("first");
-    t.far.store(2500, Ordering::Relaxed);
-    t.press("d");
-    std::thread::sleep(Duration::from_millis(2200));
-    t.press("n");
-    std::thread::sleep(Duration::from_millis(600));
-    t.far.store(500, Ordering::Relaxed);
-    t.press("d");
-    std::thread::sleep(Duration::from_millis(250));
-    t.press("l\r");
-    std::thread::sleep(Duration::from_millis(900));
-    assert!(r.join("scan/first/1").exists(), "nobody saw the question");
-    t.press("l\r");
-    t.wait_for("Deleted");
-    fs::remove_dir_all(r).unwrap();
+    in_both_views("late", |view, r| {
+        let mut t = Terminal::open(&[view], &r.join("scan"), false);
+        t.wait_for("first");
+        t.far.store(2500, Ordering::Relaxed);
+        t.press("d");
+        std::thread::sleep(Duration::from_millis(2200));
+        t.press("n");
+        std::thread::sleep(Duration::from_millis(600));
+        t.far.store(500, Ordering::Relaxed);
+        t.press("d");
+        std::thread::sleep(Duration::from_millis(250));
+        t.press("l\r");
+        std::thread::sleep(Duration::from_millis(900));
+        assert!(r.join("scan/first/1").exists(), "nobody saw the question");
+        t.press("l\r");
+        t.wait_for("Deleted");
+    });
 }
 
 /// A window that was too small for the question is made larger.
 #[test]
 fn a_question_that_comes_into_view_later_is_no_older_than_that() {
-    let Some(r) = samples("grown") else { return };
-    let mut t = Terminal::open(&[], &r.join("scan"), false);
-    t.wait_for("first");
-    t.resize(38, 30);
-    t.press("d");
-    std::thread::sleep(Duration::from_millis(200));
-    t.far.store(500, Ordering::Relaxed);
-    t.resize(100, 30);
-    t.press("l\r");
-    std::thread::sleep(Duration::from_millis(700));
-    assert!(r.join("scan/first/1").exists(), "nobody saw the question");
-    t.press("l\r");
-    t.wait_for("Deleted");
-    fs::remove_dir_all(r).unwrap();
+    in_both_views("grown", |view, r| {
+        let mut t = Terminal::open(&[view], &r.join("scan"), false);
+        t.wait_for("first");
+        t.resize(38, 30);
+        t.press("d");
+        std::thread::sleep(Duration::from_millis(200));
+        t.far.store(500, Ordering::Relaxed);
+        t.resize(100, 30);
+        t.press("l\r");
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(r.join("scan/first/1").exists(), "nobody saw the question");
+        t.press("l\r");
+        t.wait_for("Deleted");
+    });
 }
 
 /// The question comes up in the middle of a paste or of an arrow key.
 #[test]
 fn what_the_question_cuts_in_two_is_no_answer() {
-    let Some(r) = samples("cut") else { return };
-    for (start, end) in [("d\x1b[200~hello", " world\r\x1b[201~"), ("d\x1b[", "B"), ("d\x1b[200~l\r", "l\r\x1b[201~l\r")] {
-        let mut t = Terminal::open(&[], &r.join("scan"), false);
-        t.wait_for("first");
-        t.far.store(100, Ordering::Relaxed);
-        t.typed.lock().unwrap().extend(end.bytes());
-        t.press(start);
-        t.wait_for("yes");
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(r.join("scan/first/1").exists(), "{end:?}");
-        t.press("n");
-        std::thread::sleep(Duration::from_millis(100));
-        t.press("q");
-        assert!(t.ends(), "it does not hear any key after {end:?}");
-    }
-    fs::remove_dir_all(r).unwrap();
+    in_both_views("cut", |view, r| {
+        for (start, end) in [("d\x1b[200~hello", " world\r\x1b[201~"), ("d\x1b[", "B"), ("d\x1b[200~l\r", "l\r\x1b[201~l\r")] {
+            let mut t = Terminal::open(&[view], &r.join("scan"), false);
+            t.wait_for("first");
+            t.far.store(100, Ordering::Relaxed);
+            t.typed.lock().unwrap().extend(end.bytes());
+            t.press(start);
+            t.wait_for("yes");
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(r.join("scan/first/1").exists(), "{end:?}");
+            t.press("n");
+            std::thread::sleep(Duration::from_millis(100));
+            t.press("q");
+            assert!(t.ends(), "it does not hear any key after {end:?}");
+        }
+    });
 }
 
 /// One that never answers is waited for a short time.
 #[test]
 fn a_terminal_that_does_not_answer_can_delete() {
-    let Some(r) = samples("mute") else { return };
-    let mut t = Terminal::open(&[], &r.join("scan"), false);
-    t.wait_for("first");
-    t.far.store(60_000, Ordering::Relaxed);
-    t.press("d");
-    std::thread::sleep(Duration::from_millis(2300));
-    t.keys.as_mut().unwrap().write_all(b"l\r").unwrap();
-    let start = Instant::now();
-    while r.join("scan/first").exists() {
-        assert!(start.elapsed() < Duration::from_secs(5));
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    fs::remove_dir_all(r).unwrap();
+    in_both_views("mute", |view, r| {
+        let mut t = Terminal::open(&[view], &r.join("scan"), false);
+        t.wait_for("first");
+        t.far.store(60_000, Ordering::Relaxed);
+        t.press("d");
+        std::thread::sleep(Duration::from_millis(2300));
+        t.keys.as_mut().unwrap().write_all(b"l\r").unwrap();
+        let start = Instant::now();
+        while r.join("scan/first").exists() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
 }
 
 /// A held key goes on while the question comes up. None of that is an answer.
 #[test]
 fn keys_that_keep_coming_do_not_answer() {
-    let Some(r) = samples("held") else { return };
-    let mut rounds = 0;
-    for _ in 0..30 {
-        if rounds == 3 {
-            break;
+    in_both_views("held", |view, r| {
+        let mut rounds = 0;
+        for _ in 0..30 {
+            if rounds == 3 {
+                break;
+            }
+            let mut t = Terminal::open(&[view], &r.join("scan"), false);
+            t.wait_for("first");
+            t.press("d");
+            let (mut last, mut longest) = (Instant::now(), Duration::ZERO);
+            for key in "l\r".repeat(60).chars() {
+                t.keys.as_mut().unwrap().write_all(&[key as u8]).unwrap();
+                std::thread::sleep(Duration::from_millis(2));
+                longest = longest.max(last.elapsed());
+                last = Instant::now();
+            }
+            // On a busy machine this test can be held up itself, and then it proves nothing.
+            if longest < Duration::from_millis(30) {
+                rounds += 1;
+                assert!(r.join("scan/first/1").exists(), "{longest:?}");
+            } else if !r.join("scan/first").exists() {
+                fs::remove_dir_all(r).unwrap();
+                samples(&format!("held{view}"));
+            }
         }
-        let mut t = Terminal::open(&[], &r.join("scan"), false);
-        t.wait_for("first");
-        t.press("d");
-        let (mut last, mut longest) = (Instant::now(), Duration::ZERO);
-        for key in "l\r".repeat(60).chars() {
-            t.keys.as_mut().unwrap().write_all(&[key as u8]).unwrap();
-            std::thread::sleep(Duration::from_millis(2));
-            longest = longest.max(last.elapsed());
-            last = Instant::now();
-        }
-        // On a busy machine this test can be held up itself, and then it proves nothing.
-        if longest < Duration::from_millis(30) {
-            rounds += 1;
-            assert!(r.join("scan/first/1").exists(), "{longest:?}");
-        } else if !r.join("scan/first").exists() {
-            fs::remove_dir_all(&r).unwrap();
-            samples("held");
-        }
-    }
-    assert!(rounds > 0, "this machine is too busy for this test");
-    fs::remove_dir_all(r).unwrap();
+        assert!(rounds > 0, "this machine is too busy for this test");
+    });
 }
 
 #[test]
 fn typing_ahead_deletes_nothing() {
-    let Some(r) = samples("ahead") else { return };
-    for keys in ["dj\r", "dk\r", "d\x1b[B\r", "dl\r", "dy\r", "d\t\r"] {
-        let mut t = Terminal::open(&[], &r.join("scan"), false);
-        t.wait_for("first");
-        t.press(keys);
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(r.join("scan/first/1").exists() && r.join("scan/second/y").exists(), "{keys:?}");
-        t.press("j\r");
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(r.join("scan/first/1").exists(), "{keys:?}");
-    }
+    in_both_views("ahead", |view, r| {
+        for keys in ["dj\r", "dk\r", "d\x1b[B\r", "dl\r", "dy\r", "d\t\r"] {
+            let mut t = Terminal::open(&[view], &r.join("scan"), false);
+            t.wait_for("first");
+            t.press(keys);
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(r.join("scan/first/1").exists() && r.join("scan/second/y").exists(), "{keys:?}");
+            t.press("j\r");
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(r.join("scan/first/1").exists(), "{keys:?}");
+        }
+    });
+}
+
+/// The first start is simple. After that the view used last comes back, unless an option names
+/// one, and then only for that run.
+#[test]
+fn the_view_used_last_comes_back() {
+    let Some(r) = samples("view") else { return };
+    let kept = || fs::read_to_string(r.join("state/trdu/view")).ok();
+    let start = |args: &[&str], keys: &str| {
+        let mut t = Terminal::open(args, &r.join("scan"), false);
+        t.wait_for("help");
+        let advanced = String::from_utf8_lossy(&t.seen.lock().unwrap()).contains("Modified");
+        t.press(&format!("{keys}q"));
+        assert!(t.ends());
+        advanced
+    };
+    assert!(!start(&[], "jj"));
+    assert_eq!(kept(), None, "nobody chose a view yet");
+    assert!(start(&["--advanced"], ""));
+    assert_eq!(kept(), None);
+    assert!(!start(&[], "v"));
+    assert_eq!(kept().as_deref(), Some("advanced\n"));
+    assert!(!start(&["--simple"], "j"));
+    assert!(start(&[], "?v"), "an option is for one run");
+    assert_eq!(kept().as_deref(), Some("simple\n"));
+    assert!(!start(&[], ""));
+    // No place to keep it: that is no error.
+    fs::remove_dir_all(r.join("state")).unwrap();
+    fs::write(r.join("state"), "").unwrap();
+    assert!(!start(&[], "vvv"));
     fs::remove_dir_all(r).unwrap();
 }

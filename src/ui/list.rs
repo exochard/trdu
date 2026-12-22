@@ -33,7 +33,7 @@ const FLAT_ROWS: usize = 10_000;
 
 impl App {
     pub(crate) fn size(&self, e: &Entry) -> u64 {
-        if self.apparent { self.tree.apparent(e) } else { self.tree.disk(e) }
+        if self.apparent && !self.simple { self.tree.apparent(e) } else { self.tree.disk(e) }
     }
 
     pub(crate) fn item_count(&self, e: &Entry) -> u64 {
@@ -43,7 +43,7 @@ impl App {
     fn wanted(&self, i: Item, e: &Entry) -> bool {
         use std::os::unix::ffi::OsStrExt;
         let name = self.tree.name(i).as_bytes();
-        (self.show_hidden || !name.starts_with(b"."))
+        (self.show_hidden || self.simple || !name.starts_with(b"."))
             && (self.filter.is_empty() || self.filter.matches(name, self.size(e), self.now.saturating_sub(e.mtime as u64)))
     }
 
@@ -97,7 +97,7 @@ impl App {
                     if folders && self.wanted(i, e) {
                         rows.push(i);
                     } else {
-                        inside[e.dir as usize] = self.show_hidden || !self.tree.name(i).as_encoded_bytes().starts_with(b".");
+                        inside[e.dir as usize] = self.show_hidden || self.simple || !self.tree.name(i).as_encoded_bytes().starts_with(b".");
                     }
                 } else if self.wanted(i, e) {
                     rows.push(i);
@@ -109,7 +109,8 @@ impl App {
 
     fn order(&self, a: Item, b: Item) -> Ordering {
         let (x, y) = (self.tree.entry(a), self.tree.entry(b));
-        let by = match self.sort {
+        let (sort, reverse, dirs_first) = if self.simple { (Sort::Size, false, false) } else { (self.sort, self.reverse, self.dirs_first) };
+        let by = match sort {
             Sort::Name => Ordering::Equal,
             Sort::Size => self.size(y).cmp(&self.size(x)),
             Sort::Frees => self.tree.frees(b).cmp(&self.tree.frees(a)),
@@ -117,8 +118,8 @@ impl App {
             Sort::Date => y.mtime.cmp(&x.mtime),
         };
         let by = by.then_with(|| self.tree.name(a).cmp(self.tree.name(b)));
-        let by = if self.reverse { by.reverse() } else { by };
-        let first = if self.dirs_first { Reverse(x.is_dir()).cmp(&Reverse(y.is_dir())) } else { Ordering::Equal };
+        let by = if reverse { by.reverse() } else { by };
+        let first = if dirs_first { Reverse(x.is_dir()).cmp(&Reverse(y.is_dir())) } else { Ordering::Equal };
         first.then(by)
     }
 }

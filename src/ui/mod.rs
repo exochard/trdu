@@ -4,9 +4,10 @@
 mod draw;
 mod list;
 mod run;
+mod simple;
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -40,7 +41,7 @@ pub(crate) enum Dialog {
     /// The filesystem of this folder, and what the scan found on it (`Tree::on_filesystem`).
     Disk { volume: Volume, here: (u64, u64) },
     /// `sum` is of what can go. `rest` is what does not come back with it, and because of whom.
-    Confirm { victims: Vec<Victim>, sum: Together, yes: bool, rest: Rest },
+    Confirm { victims: Vec<Victim>, sum: Together, each: Vec<Share>, yes: bool, rest: Rest },
     /// What could not be deleted, and what was.
     Kept { out: Outcome, done: String },
 }
@@ -51,6 +52,16 @@ pub(crate) enum Graph {
     Percent,
     Both,
     Off,
+}
+
+/// What comes back of one of several items.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Share {
+    /// If it goes alone, see `Tree::frees`.
+    pub frees: u64,
+    pub maybe: u64,
+    /// If all of them go: with the last copy, data goes that stays with each one of them.
+    pub with_all: u64,
 }
 
 /// What deleting one item leaves on the disk, and who uses it.
@@ -120,6 +131,8 @@ pub struct App {
     pub(crate) filter: Filter,
     pub(crate) marks: BTreeSet<Item>,
     pub(crate) marked: Together,
+    /// Of more than one marked item, what goes of it with the others (`Share::with_all`).
+    pub(crate) with_all: HashMap<Item, u64>,
     /// What is being deleted right now.
     pub(crate) goes: Vec<Item>,
     pub(crate) dialog: Option<Dialog>,
@@ -130,6 +143,8 @@ pub struct App {
     /// The selected item, looked at closely while no key is pressed.
     pub(crate) about: Option<About>,
     pub(crate) read_only: bool,
+    /// The view with only the essentials. It draws the same list, always by size.
+    pub(crate) simple: bool,
     /// `b` may start a shell.
     pub(crate) shell: bool,
     /// The question about a delete is on the screen, complete.
@@ -165,6 +180,7 @@ impl App {
             filter: Filter::default(),
             marks: BTreeSet::new(),
             marked: Together::default(),
+            with_all: HashMap::new(),
             goes: Vec::new(),
             dialog: None,
             message: None,
@@ -172,6 +188,7 @@ impl App {
             here: 0,
             about: None,
             read_only,
+            simple: false,
             shell: true,
             asked: Cell::new(false),
             now,
@@ -193,7 +210,7 @@ impl App {
 
     /// True while the selected item shares data and nobody has looked up with whom.
     pub fn wants_about(&self) -> bool {
-        self.selected().is_some_and(|i| self.about.as_ref().is_none_or(|a| a.item != i))
+        !self.simple && self.selected().is_some_and(|i| self.about.as_ref().is_none_or(|a| a.item != i))
     }
 
     pub fn explain(&mut self) {
@@ -218,10 +235,20 @@ impl App {
         (who.into_iter().map(|(i, size)| (name(i), size)).collect(), unseen)
     }
 
+    /// The free space on the screen is that of the disk this folder is on. The advanced view
+    /// shows the disk of the scanned folder.
+    pub(crate) fn space_of(&self) -> u32 {
+        match &self.dialog {
+            _ if !self.simple => ROOT,
+            Some(Dialog::Confirm { victims, .. }) => self.names_from(victims),
+            _ => self.dir,
+        }
+    }
+
     /// Looks at the free space again. True if the screen now shows another number.
     pub(crate) fn space_changed(&mut self) -> bool {
         use std::os::unix::ffi::OsStrExt;
-        let path = std::ffi::CString::new(self.tree.root.as_os_str().as_bytes()).ok();
+        let path = std::ffi::CString::new(self.tree.full_path(self.space_of()).as_os_str().as_bytes()).ok();
         let new = path.and_then(|p| crate::sys::space(&p));
         let old = std::mem::replace(&mut self.space, new);
         old.map(|s| text::size(s.free)) != new.map(|s| text::size(s.free))
@@ -250,10 +277,15 @@ impl App {
     fn dialog_key(&mut self, key: KeyCode) -> Action {
         let Some(dialog) = &mut self.dialog else { return Action::None };
         let close = matches!(key, KeyCode::Esc | KeyCode::Char('q'));
+        let pages = if self.simple { 1 } else { draw::HELP.len() };
         match dialog {
             Dialog::Help { page, top } => match key {
-                KeyCode::Char('l') | KeyCode::Right | KeyCode::Tab => (*page, *top) = ((*page + 1) % draw::HELP.len(), 0),
-                KeyCode::Char('h') | KeyCode::Left => (*page, *top) = ((*page + draw::HELP.len() - 1) % draw::HELP.len(), 0),
+                KeyCode::Char('v') => {
+                    self.dialog = None;
+                    self.show_simple(!self.simple);
+                }
+                KeyCode::Char('l') | KeyCode::Right | KeyCode::Tab if pages > 1 => (*page, *top) = ((*page + 1) % pages, 0),
+                KeyCode::Char('h') | KeyCode::Left if pages > 1 => (*page, *top) = ((*page + pages - 1) % pages, 0),
                 // Drawing stops it at the last line.
                 KeyCode::Char('j') | KeyCode::Down => *top += 1,
                 KeyCode::Char('k') | KeyCode::Up => *top = top.saturating_sub(1),
@@ -330,8 +362,25 @@ impl App {
         }
     }
 
+    /// Changes the view. The folder, the selected item, the marks and the filter stay.
+    pub fn show_simple(&mut self, simple: bool) {
+        self.simple = simple;
+        // Hidden files are always listed in the simple view.
+        let here = self.selected();
+        self.show_hidden |= here.is_some_and(|i| self.path_here(i).split('/').any(|name| name.starts_with('.')));
+        self.relist();
+        // A very long flat list ends somewhere else in the other order.
+        if let Some(i) = here.filter(|i| self.flat && self.more > 0 && self.selected() != Some(*i)) {
+            self.rows.push(i);
+            self.more -= 1;
+            self.select(i);
+        }
+    }
+
     fn list_key(&mut self, key: KeyEvent) -> Action {
         match key.code {
+            KeyCode::Char('v') => self.show_simple(!self.simple),
+            KeyCode::Char('i' | 'D' | 'f' | 'n' | 's' | 'F' | 'C' | 'M' | 't' | 'a' | 'g' | 'u' | 'c' | 'm' | 'e' | 'b' | '*') if self.simple => self.message = Some("v advanced".into()),
             KeyCode::Char('q') => return Action::Quit,
             KeyCode::Char('?') | KeyCode::F(1) => self.dialog = Some(Dialog::Help { page: 0, top: 0 }),
             KeyCode::Char('D') => {
@@ -484,6 +533,8 @@ impl App {
     fn set_marks(&mut self, marks: BTreeSet<Item>) {
         let items: Vec<Item> = marks.iter().copied().collect();
         self.marked = if items.is_empty() { Together::default() } else { self.tree.together(&items) };
+        let outer = self.tree.outermost(&items);
+        self.with_all = if items.len() < 2 { HashMap::new() } else { outer.iter().copied().zip(self.tree.each(&outer, &outer)).collect() };
         self.marks = marks;
     }
 
@@ -562,7 +613,19 @@ impl App {
         if !self.marks.is_empty() {
             self.marked = sum;
         }
-        self.dialog = Some(Dialog::Confirm { sum, victims, yes: false, rest });
+        let share = |(i, with_all): (&Item, u64)| {
+            let dir = self.tree.entry(*i).dir;
+            let has_locked = locked.contains(i) || self.tree.entry(*i).is_dir() && locked.iter().any(|l| self.tree.reached_from(dir, *l));
+            let (frees, maybe) = if has_locked {
+                let can = self.tree.together(&self.tree.without(&[*i], &locked));
+                (can.frees, can.maybe)
+            } else {
+                self.tree.frees(*i)
+            };
+            Share { frees, maybe, with_all }
+        };
+        let each = items.iter().zip(self.tree.each(&items, &goes)).map(share).collect();
+        self.dialog = Some(Dialog::Confirm { sum, victims, each, yes: false, rest });
     }
 
     /// Takes what was deleted out of the tree and says so. `seen` is what

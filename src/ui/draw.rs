@@ -14,12 +14,12 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Widget};
 
-use super::{App, Dialog, Graph, Rest, Sort};
+use super::{App, Dialog, Graph, Rest, Sort, simple};
 use crate::delete::Victim;
 use crate::text;
 use crate::tree::{Entry, Item, ROOT, Together, flag};
 
-type Keys = &'static [(&'static str, &'static str)];
+pub(super) type Keys = &'static [(&'static str, &'static str)];
 pub(crate) const HELP: [(&str, Keys); 5] = [
     (
         "Browse",
@@ -64,7 +64,7 @@ pub(crate) const HELP: [(&str, Keys); 5] = [
             ("e", "show hidden files"),
             ("g", "graph, percent, both, none"),
             ("a", "on disk, apparent size"),
-            ("", ""),
+            ("v", "simple view"),
             ("i", "details"),
             ("D", "size, used, free"),
             ("r", "rescan"),
@@ -101,9 +101,9 @@ pub(crate) const HELP: [(&str, Keys); 5] = [
 ];
 
 /// Text that steps back but still has to be read.
-const SOFT: Style = Style::new().fg(Color::Indexed(245));
-const BOLD: Style = Style::new().add_modifier(Modifier::BOLD);
-const PLAIN: Style = Style::new();
+pub(super) const SOFT: Style = Style::new().fg(Color::Indexed(245));
+pub(super) const BOLD: Style = Style::new().add_modifier(Modifier::BOLD);
+pub(super) const PLAIN: Style = Style::new();
 const YELLOW: Color = Color::Indexed(220);
 const RED: Color = Color::Indexed(160);
 const HERE: [Style; 2] = [Style::new().fg(Color::Indexed(16)).bg(YELLOW), Style::new().fg(Color::Indexed(16)).bg(Color::Indexed(136))];
@@ -123,19 +123,25 @@ fn weight(bytes: u64, color: Color) -> Style {
 }
 
 /// A size at the right end of its column, its `≤` or `≥` in grey right before it.
-fn sized(buf: &mut Buffer, x: u16, y: u16, columns: u16, shown: &str, style: Style) {
+pub(super) fn sized(buf: &mut Buffer, x: u16, y: u16, columns: u16, shown: &str, style: Style) {
     let number = shown.trim_start_matches(['≤', '≥', ' ']);
     let at = x + columns - width(shown);
     buf.set_string(at, y, shown, SOFT);
     buf.set_string(x + columns - width(number), y, number, style);
 }
 
-fn width(s: &str) -> u16 {
+/// What comes back, in words that need no sign: `4.2 to 5.3 GiB`.
+pub(super) fn back(certain: u64, maybe: u64) -> String {
+    let most = certain + maybe;
+    if text::matters(certain, most) { text::range(certain, most) } else { text::size(certain) }
+}
+
+pub(super) fn width(s: &str) -> u16 {
     text::width(s) as u16
 }
 
 /// Writes at the right end of a row if `from` leaves room for it.
-fn right(buf: &mut Buffer, area: Rect, y: u16, from: u16, text: &str, style: Style) {
+pub(super) fn right(buf: &mut Buffer, area: Rect, y: u16, from: u16, text: &str, style: Style) {
     let w = width(text);
     if from + 1 + w <= area.right() {
         buf.set_string(area.right() - w, y, text, style);
@@ -161,12 +167,17 @@ struct Part<'a> {
 
 impl App {
     pub fn draw(&mut self, frame: &mut Frame) {
+        self.space_changed();
         let list = self.parts(frame.area()).list;
-        self.page = list.height.max(1) as usize;
+        self.page = if self.simple { simple::page(frame.area(), self.rows.len()) } else { list.height.max(1) as usize };
         self.top = self.top.min(self.rows.len().saturating_sub(self.page));
         self.top = self.top.clamp((self.cursor + 1).saturating_sub(self.page), self.cursor);
         if let Some(Dialog::Help { page, top }) = &mut self.dialog {
-            *top = (*top).min(HELP[*page].1.len().saturating_sub(list.height as usize));
+            let (lines, room) = match self.simple {
+                true => (simple::help_length(), simple::window_in(frame.area()).height.saturating_sub(2)),
+                false => (HELP[*page].1.len(), list.height),
+            };
+            *top = (*top).min(lines.saturating_sub(room as usize));
         }
         self.paint(frame);
     }
@@ -195,7 +206,7 @@ impl App {
     /// Where a window goes: from the strips to the last line, or everywhere if that is low.
     pub(crate) fn window_in(&self, area: Rect) -> Rect {
         let list = self.parts(area).list;
-        let below = Rect { y: list.y - 1, height: list.height + 2, ..list };
+        let below = if self.simple { simple::window_in(area) } else { Rect { y: list.y - 1, height: list.height + 2, ..list } };
         if below.height < 7 { area } else { below }
     }
 
@@ -207,19 +218,23 @@ impl App {
             frame.render_widget("Window too small", area);
             return;
         }
-        let buf = frame.buffer_mut();
-        let parts = self.parts(area);
-        self.strips(buf, area, &parts);
-        let list = parts.list;
-        if self.dialog.is_some() {
-            // Everything between the strips and the last line.
-            self.dialog(buf, Rect { y: list.y - 1, height: list.height + 2, ..list });
+        if self.simple {
+            self.paint_simple(frame);
         } else {
-            self.heads(buf, list);
-            self.rows_in(buf, list);
-            self.about_line(buf, Rect { y: area.bottom() - 2, height: 1, ..area });
+            let buf = frame.buffer_mut();
+            let parts = self.parts(area);
+            self.strips(buf, area, &parts);
+            let list = parts.list;
+            if self.dialog.is_some() {
+                // Everything between the strips and the last line.
+                self.dialog(buf, Rect { y: list.y - 1, height: list.height + 2, ..list });
+            } else {
+                self.heads(buf, list);
+                self.rows_in(buf, list);
+                self.about_line(buf, Rect { y: area.bottom() - 2, height: 1, ..area });
+            }
+            self.footer(buf, area);
         }
-        self.footer(buf, area);
         if self.typing && self.dialog.is_none() {
             let x = 9 + width(&self.line);
             frame.set_cursor_position((x.min(area.right() - 1), area.bottom() - 1));
@@ -266,7 +281,7 @@ impl App {
     }
 
     /// What the list is narrowed or widened to.
-    fn note(&self) -> String {
+    pub(super) fn note(&self) -> String {
         let found = text::count((self.rows.len() + self.more) as u64);
         match (self.flat, self.filter.is_empty()) {
             (_, false) if !self.typing => format!("filter {}, {found} found", text::keep_end(&self.line, 30)),
@@ -278,20 +293,11 @@ impl App {
     /// The first strip: the whole filesystem with this scan in it.
     fn disk(&self, buf: &mut Buffer, area: Rect, y: u16) {
         let Some(space) = self.space else { return };
+        let (free, style) = self.free_after();
         let device = self.tree.mount(ROOT).map_or("", |m| m.source.rsplit('/').next().unwrap_or_default());
         let (x, _) = buf.set_stringn(area.x, y, device, area.width as usize / 2, BOLD);
         buf.set_string(x + 2, y, text::size(space.size), SOFT);
-        // What goes on another disk makes no space on this one.
-        let on = |i: &Item| if self.tree.entry(*i).is_dir() { self.tree.entry(*i).dir } else { i.dir };
-        let same = |i: &Item| self.tree.dirs[on(i) as usize].filesystem == self.tree.dirs[ROOT as usize].filesystem;
-        let (sum, counts) = match &self.dialog {
-            Some(Dialog::Confirm { sum, victims, .. }) => (*sum, victims.iter().all(|v| same(&v.item))),
-            _ => (self.marked, self.marks.iter().all(same)),
-        };
-        let (now, after) = (text::size(space.free), text::size(space.free + if counts { sum.frees } else { 0 }));
-        let changes = now != after;
-        let free = if changes { format!("{now} free, {after} after") } else { format!("{now} free") };
-        right(buf, area, y, x + 12, &free, if changes { PLAIN } else { SOFT });
+        right(buf, area, y, x + 12, &free, style);
 
         let name = text::name(self.tree.root.file_name().unwrap_or(self.tree.root.as_os_str()));
         // All three stay visible with their names, however little one of them is.
@@ -306,6 +312,25 @@ impl App {
             part("free".into(), space.free + space.reserved, [SOFT; 2]),
         ];
         self.strip(buf, Rect { y: y + 1, height: 1, ..area }, &blocks);
+    }
+
+    /// Free space, now and after a delete of what is marked or asked about.
+    pub(super) fn free_after(&self) -> (String, Style) {
+        let Some(space) = self.space else { return Default::default() };
+        let disk = |dir: u32| self.tree.dirs[dir as usize].filesystem;
+        let on = |i: &Item| if self.tree.entry(*i).is_dir() { self.tree.entry(*i).dir } else { i.dir };
+        let same = |i: &Item| disk(on(i)) == disk(self.space_of());
+        // What goes on another disk makes no space on this one.
+        let (sum, counts) = match &self.dialog {
+            Some(Dialog::Confirm { sum, victims, .. }) => (*sum, victims.iter().all(|v| same(&v.item))),
+            _ => (self.marked, self.marks.iter().all(same)),
+        };
+        let (frees, maybe) = if counts { (sum.frees, sum.maybe) } else { (0, 0) };
+        let now = text::size(space.free);
+        let least = space.free + frees;
+        let range = self.simple && text::matters(frees, frees + maybe);
+        let after = if range { text::range(least, least + maybe) } else { text::size(least) };
+        if now != after { (format!("{now} free, {after} after"), PLAIN) } else { (format!("{now} free"), SOFT) }
     }
 
     fn blocks(&self, n: usize) -> Vec<Part<'_>> {
@@ -568,12 +593,7 @@ impl App {
     fn footer(&self, buf: &mut Buffer, area: Rect) {
         let (y, area) = (area.bottom() - 1, Rect { x: area.x + 1, width: area.width - 2, ..area });
         if self.typing {
-            let end = buf.set_stringn(area.x, y, "Filter  ", area.width as usize, BOLD).0;
-            let end = buf.set_stringn(end, y, &self.line, area.right().saturating_sub(end) as usize, PLAIN).0;
-            let found = (self.rows.len() + self.more) as u64;
-            let found = if self.line.is_empty() || found == 0 { String::new() } else { format!("{} found   ", text::count(found)) };
-            right(buf, area, y, end, &format!("{found}Enter apply   Esc clear"), SOFT);
-            return;
+            return self.typed(buf, area, y);
         }
         let t = &self.tree.dirs[self.dir as usize].totals;
         let size = if self.apparent { format!("Apparent size {}", text::size(t.apparent)) } else { format!("On disk {}", text::disk(t.disk, t.at_most)) };
@@ -591,7 +611,16 @@ impl App {
         right(buf, area, y, end + 2, "trdu  ? help", SOFT);
     }
 
-    fn dialog(&self, buf: &mut Buffer, area: Rect) {
+    /// The last line while a filter is typed.
+    pub(super) fn typed(&self, buf: &mut Buffer, area: Rect, y: u16) {
+        let end = buf.set_stringn(area.x, y, "Filter  ", area.width as usize, BOLD).0;
+        let end = buf.set_stringn(end, y, &self.line, area.right().saturating_sub(end) as usize, PLAIN).0;
+        let found = (self.rows.len() + self.more) as u64;
+        let found = if self.line.is_empty() || found == 0 { String::new() } else { format!("{} found   ", text::count(found)) };
+        right(buf, area, y, end, &format!("{found}Enter apply   Esc clear"), SOFT);
+    }
+
+    pub(super) fn dialog(&self, buf: &mut Buffer, area: Rect) {
         let label = |name: &str, value: String| Line::from(vec![Span::styled(format!("{name:<13}  "), SOFT), Span::raw(value)]);
         match self.dialog.as_ref() {
             Some(Dialog::Help { page, top }) => {
@@ -643,7 +672,7 @@ impl App {
                 let title = mount.map_or(String::new(), |m| format!("{}  {}", m.source, m.fstype));
                 window(buf, area, &title, "Esc close", Color::Reset, lines);
             }
-            Some(Dialog::Confirm { victims, sum, yes, rest }) => self.question(buf, area, victims, sum, *yes, rest),
+            Some(Dialog::Confirm { victims, sum, yes, rest, .. }) => self.question(buf, area, victims, sum, *yes, rest),
             Some(Dialog::Kept { out, done }) => {
                 let shown = (area.height as usize).saturating_sub(5).clamp(1, 12);
                 let mut lines: Vec<Line> = out.kept.iter().take(shown).map(|(path, why)| {
@@ -676,11 +705,11 @@ impl App {
         let longest = paths.iter().take(8).map(|p| width(p)).max().unwrap_or(0);
         let columns = (longest + 16).clamp(64, 110).min(area.width);
         let room = columns.saturating_sub(4) as usize;
-        let rest = [("Stays  ", ", shared with ", &rest.shared), ("Open   ", ", ", &rest.open), ("Locked ", ", ", &rest.locked)];
-        let rest: Vec<_> = rest.into_iter().filter(|(.., (size, _))| *size > 0).collect();
+        let answer = self.answer(sum, rest, yes, room);
         let names = text::in_full(&paths, room.saturating_sub(12).max(1), text::keep_ends);
         // What has to be there: the names, the sizes, the buttons and the frame.
-        let extra = rest.len();
+        // Frees, a free line and the buttons are in every answer.
+        let extra = answer.len() - 3;
         let left = (area.height as usize).saturating_sub(6 + extra);
         let shown = if victims.len() == 1 { left.min(1) } else { text::fitting_in(&names[..victims.len().min(8)], left) };
         let taken: usize = names[..shown].iter().map(Vec::len).sum();
@@ -702,20 +731,7 @@ impl App {
         if spare >= 2 {
             lines.push(Line::default());
         }
-        let most = sum.frees + sum.maybe;
-        let frees = if text::matters(sum.frees, most) { text::range(sum.frees, most) } else { text::size(sum.frees) };
-        lines.push(Line::from(vec![Span::styled("Frees  ", SOFT), Span::styled(frees, BOLD)]));
-        for (label, by, (size, name)) in rest {
-            let name = if name.is_empty() { String::new() } else { format!("{by}{}", text::keep_ends(name, room.saturating_sub(30))) };
-            lines.push(Line::from(vec![Span::styled(label, SOFT), Span::raw(format!("{}{name}", text::size(*size)))]));
-        }
-        if spare >= 1 {
-            lines.push(Line::default());
-        }
-        let on = Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD);
-        let danger = BOLD.fg(Color::White).bg(Color::Red);
-        let (no, go) = if yes { (Style::new(), danger) } else { (on, Style::new()) };
-        lines.push(Line::from(vec![Span::styled("  no  ", no), Span::raw("   "), Span::styled("  yes  ", go)]));
+        lines.extend(answer.into_iter().enumerate().filter(|(n, _)| spare >= 1 || *n != extra + 1).map(|(_, line)| line));
         if shown == 0 || lines.len() + 2 > area.height as usize || area.width < 40 {
             window(buf, area, "Delete", "Esc", Color::Red, vec![Line::raw("Window too small")]);
             return;
@@ -726,6 +742,24 @@ impl App {
         };
         self.asked.set(true);
         window(buf, area, &title, "Esc cancel", Color::Red, lines);
+    }
+
+    /// The end of the question, the same in both views: what comes back, what does not and why,
+    /// a free line, and the buttons.
+    pub(super) fn answer(&self, sum: &Together, rest: &Rest, yes: bool, room: usize) -> Vec<Line<'static>> {
+        let mut lines = vec![Line::from(vec![Span::styled("Frees  ", SOFT), Span::styled(back(sum.frees, sum.maybe), BOLD)])];
+        for (label, by, (size, name)) in [("Stays  ", ", shared with ", &rest.shared), ("Open   ", ", ", &rest.open), ("Locked ", ", ", &rest.locked)] {
+            if *size > 0 {
+                let name = if name.is_empty() { String::new() } else { format!("{by}{}", text::keep_ends(name, room.saturating_sub(30))) };
+                lines.push(Line::from(vec![Span::styled(label, SOFT), Span::raw(format!("{}{name}", text::size(*size)))]));
+            }
+        }
+        let on = Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD);
+        let danger = BOLD.fg(Color::White).bg(Color::Red);
+        let (no, go) = if yes { (Style::new(), danger) } else { (on, Style::new()) };
+        lines.push(Line::default());
+        lines.push(Line::from(vec![Span::styled("  no  ", no), Span::raw("   "), Span::styled("  yes  ", go)]));
+        lines
     }
 
     fn details(&self, i: Item, label: impl Fn(&str, String) -> Line<'static>) -> Vec<Line<'static>> {

@@ -14,6 +14,8 @@ Usage: trdu [options] [folder]
 
   -x, --one-file-system  do not enter other mounts
   -r, --read-only        no delete; -rr: no shell either
+      --simple           only the essentials
+      --advanced         every column and key; v switches
   -p, --plain            print a list and exit
   -n, --lines <n>        length of that list (default 20)
       --no-shared        count shared data every time, as du does (faster)
@@ -26,17 +28,21 @@ struct Args {
     lines: usize,
     plain: bool,
     read_only: u8,
+    /// Without it the view used last.
+    simple: Option<bool>,
     scan: Options,
 }
 
 fn args() -> Result<Option<Args>, lexopt::Error> {
-    let mut a = Args { path: ".".into(), lines: 20, plain: false, read_only: 0, scan: Options::default() };
+    let mut a = Args { path: ".".into(), lines: 20, plain: false, read_only: 0, simple: None, scan: Options::default() };
     let mut p = lexopt::Parser::from_env();
     while let Some(arg) = p.next()? {
         match arg {
             Short('p') | Long("plain") => a.plain = true,
             Short('n') | Long("lines") => (a.lines, a.plain) = (p.value()?.parse()?, true),
             Short('r') | Long("read-only") => a.read_only = a.read_only.saturating_add(1),
+            Long("simple") => a.simple = Some(true),
+            Long("advanced") => a.simple = Some(false),
             Short('x') | Long("one-file-system") => a.scan.one_mount = true,
             Long("no-shared") => a.scan.extents = false,
             Short('j') | Long("threads") => a.scan.threads = p.value()?.parse()?,
@@ -65,7 +71,7 @@ fn main() -> ExitCode {
         }
     };
     let screen = std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
-    let done = if a.plain || !screen { print(&a) } else { trdu::ui::run(&a.path, &a.scan, a.read_only) };
+    let done = if a.plain || !screen { print(&a) } else { trdu::ui::run(&a.path, &a.scan, a.read_only, a.simple) };
     match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

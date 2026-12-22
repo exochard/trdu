@@ -876,6 +876,50 @@ impl Tree {
         t
     }
 
+    /// For each of these items, how much of its data goes when all of `goes` does (`without`). What
+    /// several of them share counts for each one.
+    pub fn each(&self, items: &[Item], goes: &[Item]) -> Vec<u64> {
+        let mut of_dir: Vec<Option<usize>> = vec![None; self.dirs.len()];
+        let mut of_file = HashMap::new();
+        for (n, i) in items.iter().enumerate() {
+            match self.entry(*i).dir {
+                NOT_A_DIR => drop(of_file.insert(*i, n)),
+                d => of_dir[d as usize] = Some(n),
+            }
+        }
+        for (n, d) in self.dirs.iter().enumerate().skip(1) {
+            of_dir[n] = of_dir[n].or(of_dir[d.parent as usize]);
+        }
+        let of = |i: Item| of_file.get(&i).copied().or(of_dir[i.dir as usize]);
+        let mut each = vec![0; items.len()];
+        let mut add = |who: &mut dyn Iterator<Item = Item>, size: u64| {
+            for n in who.filter_map(of).collect::<HashSet<_>>() {
+                each[n] += size;
+            }
+        };
+        let goes = self.reach(goes);
+        for d in goes.dirs() {
+            let own = &self.dirs[d as usize].own;
+            add(&mut std::iter::once(Item { dir: d, at: NO_ENTRY }), own.frees + own.maybe);
+        }
+        for i in goes.files.iter().filter(|i| !goes.dirs[i.dir as usize] && !self.entry(**i).is_dir() && !self.entry(**i).has(flag::HARD_LINK)) {
+            let (certain, doubt) = self.split(*i);
+            add(&mut std::iter::once(*i), certain + doubt);
+        }
+        for same in self.links.chunk_by(|a, b| (a.dev, a.ino) == (b.dev, b.ino)) {
+            if same.iter().filter(|l| goes.has(l.item)).count() >= same[0].names as usize {
+                add(&mut same.iter().map(|l| l.item), same[0].disk);
+            }
+        }
+        let elsewhere = self.with_names_elsewhere();
+        pieces(&self.shared, |start, end, users| {
+            if users.iter().any(|u| goes.has(u.item)) && Self::keeper(users, &|i| goes.has(i) && !elsewhere.contains(&i)).is_none() {
+                add(&mut users.iter().map(|u| u.item), end - start);
+            }
+        });
+        each
+    }
+
     fn entry_mut(&mut self, i: Item) -> &mut Entry {
         let d = &self.dirs[i.dir as usize];
         &mut self.segments[d.segment as usize].entries[(d.first + i.at) as usize]
