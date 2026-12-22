@@ -153,9 +153,14 @@ def without_check(fault):
         path = at / file
         text = path.read_text()
         path.write_text(text.replace(check, without))
-        # A test that failed by chance passes the second time, and then the others are asked.
-        while (failed := failing(name, at)) and not failing(name, at, failed):
+        # A test that failed by chance passes the second time, and then the others are asked. One
+        # that never fails by itself proves nothing.
+        for _ in range(3):
+            failed = failing(name, at)
+            if not failed or failing(name, at, failed):
+                break
             print("by chance", f"{name}: {', '.join(failed)}", flush=True)
+            failed = []
         path.write_text(text)
     finally:
         places.put(at)
