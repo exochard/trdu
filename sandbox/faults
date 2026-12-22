@@ -4,7 +4,8 @@
 Works on a copy in tmp/, and every test runs in the sandbox. Run it after a change to the
 code that deletes: sandbox/faults [words of one check]
 """
-import os, re, shutil, subprocess, sys
+import os, queue, re, shutil, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -42,39 +43,55 @@ only = " ".join(sys.argv[1:])
 for name, file, check, _ in FAULTS:
     if (REPO / file).read_text().count(check) != 1:
         sys.exit(f"{file} no longer has this once, update sandbox/faults: {check}")
-shutil.rmtree(COPY / "src", ignore_errors=True)
-for part in ["src", "tests", "sandbox", ".cargo"]:
-    # With new dates, or cargo keeps what an interrupted run has built.
-    shutil.copytree(REPO / part, COPY / part, dirs_exist_ok=True, copy_function=shutil.copy)
-for part in ["Cargo.toml", "Cargo.lock"]:
-    shutil.copy(REPO / part, COPY / part)
-
-env = dict(os.environ, CARGO_TARGET_DIR=str(COPY / "target"), TRDU_TEST_ALL="1")
-command = ["cargo", "test", "--no-fail-fast", "--lib"] + [a for t in TESTS for a in ("--test", t)]
+env = dict(os.environ, TRDU_TEST_ALL="1")
+command = ["cargo", "test", "--lib"] + [a for t in TESTS for a in ("--test", t)]
 
 
-def failing():
-    ran = subprocess.run(command, cwd=COPY, env=env, capture_output=True, text=True)
+def copy(n):
+    """A place to build and test in, next to others that do the same."""
+    to = COPY / str(n)
+    shutil.rmtree(to / "src", ignore_errors=True)
+    for part in ["src", "tests", "sandbox", ".cargo"]:
+        # With new dates, or cargo keeps what an interrupted run has built.
+        shutil.copytree(REPO / part, to / part, dirs_exist_ok=True, copy_function=shutil.copy)
+    for part in ["Cargo.toml", "Cargo.lock"]:
+        shutil.copy(REPO / part, to / part)
+    return to
+
+
+def failing(name, at):
+    # Stops at the first program with a failure, which is all that has to be known.
+    ran = subprocess.run(command, cwd=at, env=dict(env, CARGO_TARGET_DIR=str(at / "target")), capture_output=True, text=True)
     output = ran.stdout + ran.stderr
     if re.search(r"^error(\[|: could not compile)", output, re.M):
-        sys.exit(f"does not build: {name}\n{output[-2000:]}")
-    return sorted(set(re.findall(r"^test (\S+) \.\.\. FAILED", output, re.M)))
+        raise RuntimeError(f"does not build: {name}\n{output[-2000:]}")
+    failed = sorted(set(re.findall(r"^test (\S+) \.\.\. FAILED", output, re.M)))
+    # A signal can end a test program before it says anything.
+    return failed or ["a test program ended early"] * (ran.returncode != 0)
+
+
+def without_check(fault):
+    name, file, check, without = fault
+    at = places.get()
+    try:
+        path = at / file
+        text = path.read_text()
+        path.write_text(text.replace(check, without))
+        failed = failing(name, at)
+        path.write_text(text)
+    finally:
+        places.put(at)
+    print("noticed" if failed else "MISSED ", f"{name}: {', '.join(failed)}", flush=True)
+    return not failed
 
 
 # With every check in place nothing may fail, or a failure below would prove nothing.
-name = "every check in place"
-if failed := failing():
+if failed := failing("every check in place", copy(0)):
     sys.exit(f"these fail with every check in place: {', '.join(failed)}")
-missed = 0
-for name, file, check, without in FAULTS:
-    if only not in name:
-        continue
-    path = COPY / file
-    text = path.read_text()
-    path.write_text(text.replace(check, without))
-    failed = failing()
-    path.write_text(text)
-    missed += not failed
-    print("noticed" if failed else "MISSED ", f"{name}: {', '.join(failed)}", flush=True)
+places = queue.Queue()
+for n in range(max(1, min(4, os.cpu_count() // 4))):
+    places.put(copy(n))
+with ThreadPoolExecutor(places.qsize()) as pool:
+    missed = sum(pool.map(without_check, [f for f in FAULTS if only in f[0]]))
 shutil.rmtree(COPY)
 sys.exit(missed > 0)
