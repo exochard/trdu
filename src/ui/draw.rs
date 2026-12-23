@@ -1003,6 +1003,16 @@ impl App {
     }
 }
 
+/// A line with a part of it going to and fro, for work whose end nobody knows.
+pub(crate) fn moving(columns: u16, since: std::time::Duration, color: Color) -> Line<'static> {
+    let (all, part) = (columns.min(60) as usize, columns.min(60) as usize / 5);
+    // Slower at the ends.
+    let at = (1. - (since.as_secs_f64() * 2.5).cos()) / 2.;
+    let from = ((all - part) as f64 * at).round() as usize;
+    let line = |n: usize, style: Style, line: &str| Span::styled(line.repeat(n), style);
+    Line::from(vec![line(from, SOFT, LINES[2]), line(part, PLAIN.fg(color), LINES[0]), line(all - part - from, SOFT, LINES[2])])
+}
+
 /// Takes the place of the list: a title, how to leave, and the lines.
 pub(crate) fn window(buf: &mut Buffer, area: Rect, title: &str, corner: &str, color: Color, lines: Vec<Line>) {
     Clear.render(area, buf);

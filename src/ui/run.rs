@@ -14,10 +14,11 @@ use ratatui::DefaultTerminal;
 use ratatui::crossterm::cursor::position;
 use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::execute;
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::draw::window;
+use super::draw::{SOFT, moving, window};
 use super::{Action, App};
 use crate::delete::{self, Answer, Base, Victim, reason};
 use crate::look;
@@ -397,19 +398,28 @@ fn work_shown<T: Send>(terminal: &mut DefaultTerminal, app: Option<&App>, about:
                     let area = f.area();
                     let area = app.map_or(area, |app| {
                         app.paint(f);
-                        app.window_in(area)
+                        // Also over what is beside the list.
+                        Rect { width: area.width, ..app.window_in(area) }
                     });
                     let at = p.at.lock().map(|at| text::name(at.as_os_str())).unwrap_or_default();
                     let at = at.strip_prefix(&about).unwrap_or(&at).trim_start_matches('/');
-                    let bytes = p.bytes.load(Ordering::Relaxed);
-                    let size = if bytes > 0 { format!(", {}", text::size(bytes)) } else { String::new() };
-                    let lines = vec![
-                        Line::raw(text::keep_end(&about, 64)),
-                        Line::default(),
-                        Line::raw(format!("{}{size}", text::items(p.items.load(Ordering::Relaxed)))),
-                        Line::raw(text::keep_ends(at, 64)),
-                    ];
-                    window(f.buffer_mut(), area, "Scanning", keys, Color::Reset, lines);
+                    let size = Some(p.bytes.load(Ordering::Relaxed)).filter(|bytes| *bytes > 0).map_or(String::new(), text::size);
+                    let items = text::items(p.items.load(Ordering::Relaxed));
+                    let columns = area.width.saturating_sub(2);
+                    let mut lines = vec![moving(columns, start.elapsed(), Color::Blue), Line::default(), Line::raw(items), Line::styled(text::keep_ends(at, columns as usize), SOFT)];
+                    // At the start the folder and its size are where they will be above the list.
+                    let title = if app.is_none() {
+                        lines[2].spans.insert(0, Span::raw("Scanning  "));
+                        text::keep_end(&about, (columns as usize).saturating_sub(size.len() + keys.len() + 6))
+                    } else {
+                        lines[2].spans.push(Span::raw(if size.is_empty() { size.clone() } else { format!("   {size}") }));
+                        "Scanning".into()
+                    };
+                    window(f.buffer_mut(), area, &title, keys, Color::Reset, lines);
+                    if app.is_none() {
+                        let x = area.x + 3 + text::width(&title) as u16;
+                        f.buffer_mut().set_stringn(x, area.y, size, area.right().saturating_sub(x) as usize, SOFT);
+                    }
                 })?;
             }
             Ok(())
@@ -492,7 +502,7 @@ fn delete_shown(terminal: &mut DefaultTerminal, app: &mut App, victims: Vec<Vict
                 let before = visible;
                 terminal.draw(|f| {
                     screen.paint(f);
-                    let area = screen.window_in(f.area());
+                    let area = Rect { width: f.area().width, ..screen.window_in(f.area()) };
                     visible = area.height >= 7 && area.width >= 40;
                     match &asking {
                         None => {
@@ -502,14 +512,15 @@ fn delete_shown(terminal: &mut DefaultTerminal, app: &mut App, victims: Vec<Vict
                                 true => ("Moving", "q stop", Color::Reset),
                                 false => ("Deleting", "q stop", Color::Red),
                             };
-                            window(f.buffer_mut(), area, title, corner, color, vec![line]);
+                            let line_color = if color == Color::Red { Color::Red } else { Color::Blue };
+                            window(f.buffer_mut(), area, title, corner, color, vec![moving(area.width.saturating_sub(2), start.elapsed(), line_color), Line::default(), line]);
                         }
                         Some((path, why, n)) => {
                             let choices = ANSWERS.iter().enumerate().map(|(i, (_, name))| {
                                 let on = if i == *n { Modifier::REVERSED | Modifier::BOLD } else { Modifier::empty() };
                                 Span::styled(format!("  {name}  "), Style::new().add_modifier(on))
                             });
-                            let mut lines = vec![Line::raw(text::keep_ends(&text::name(screen.whole_in_trash(path).as_os_str()), 60)), Line::styled(why.clone(), Style::new().fg(Color::Red))];
+                            let mut lines = vec![Line::raw(text::keep_ends(&text::name(screen.whole_in_trash(path).as_os_str()), area.width.saturating_sub(2) as usize)), Line::styled(why.clone(), Style::new().fg(Color::Red))];
                             if !to_trash {
                                 lines.push(Line::raw(format!("{} deleted so far", text::items(p.removed.load(Ordering::Relaxed)))));
                             }
