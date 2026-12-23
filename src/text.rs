@@ -71,6 +71,14 @@ pub fn range(low: u64, high: u64) -> String {
     }
 }
 
+/// How much something has grown: `+1.2 GiB`, `-300.0 MiB`, or nothing.
+pub fn grown(by: i64) -> String {
+    match by {
+        0 => String::new(),
+        _ => format!("{}{}", if by > 0 { '+' } else { '-' }, size(by.unsigned_abs())),
+    }
+}
+
 pub fn items(n: u64) -> String {
     format!("{} item{}", count(n), if n == 1 { "" } else { "s" })
 }
@@ -165,8 +173,19 @@ fn fitting(s: &str, mut columns: usize) -> usize {
 }
 
 /// All of a text, on as many lines as it takes.
-pub fn wrap(mut s: &str, columns: usize) -> Vec<String> {
+pub fn wrap(s: &str, columns: usize) -> Vec<String> {
+    wrap_after(s, columns, columns)
+}
+
+/// As `wrap`, with another width for the first line.
+fn wrap_after(mut s: &str, first: usize, columns: usize) -> Vec<String> {
     let mut lines = Vec::new();
+    if width(s) <= first {
+        return vec![s.to_owned()];
+    }
+    let end = fitting(s, first).max(s.graphemes(true).next().map_or(0, str::len));
+    lines.push(s[..end].to_owned());
+    s = &s[end..];
     while width(s) > columns {
         // At least one character, however narrow the window is.
         let end = fitting(s, columns).max(s.graphemes(true).next().map_or(0, str::len));
@@ -180,16 +199,18 @@ pub fn wrap(mut s: &str, columns: usize) -> Vec<String> {
 /// Names of what is asked about: all in full if there are `room` lines for that, or each on one
 /// line. The only one is always there in full, on as many lines as that takes, and so are those
 /// that would look the same. With each name comes what tells it from another one at the same place.
-pub fn in_full(names: &[(String, String)], columns: usize, room: usize, shorten: impl Fn(&str, usize) -> String) -> Vec<Vec<String>> {
+/// The first line of a name has so many `columns`, those `below` it have others.
+pub fn in_full(names: &[(String, String)], (columns, below): (usize, usize), room: usize, shorten: impl Fn(&str, usize) -> String) -> Vec<Vec<String>> {
     // The name is not shortened for the sake of the other, which gets a line of its own instead.
     let with = |mut lines: Vec<String>, end: &str| {
+        let columns = if lines.len() > 1 { below } else { columns };
         match lines.last_mut() {
             Some(last) if end.is_empty() || width(last) + width(end) <= columns => last.push_str(end),
             _ => lines.push(end.to_owned()),
         }
         lines
     };
-    let whole: Vec<Vec<String>> = names.iter().take(room + 1).map(|(name, end)| with(wrap(name, columns), end)).collect();
+    let whole: Vec<Vec<String>> = names.iter().take(room + 1).map(|(name, end)| with(wrap_after(name, columns, below), end)).collect();
     if whole.len() == names.len() && whole.iter().map(Vec::len).sum::<usize>() <= room {
         return whole;
     }
@@ -198,7 +219,7 @@ pub fn in_full(names: &[(String, String)], columns: usize, room: usize, shorten:
     for (short, (name, _)) in short.iter().zip(names) {
         alike.entry(short).or_default().insert(name);
     }
-    let lines = |((name, end), short): (&(String, String), &String)| with(if names.len() == 1 || alike[short].len() > 1 { wrap(name, columns) } else { vec![short.clone()] }, end);
+    let lines = |((name, end), short): (&(String, String), &String)| with(if names.len() == 1 || alike[short].len() > 1 { wrap_after(name, columns, below) } else { vec![short.clone()] }, end);
     names.iter().zip(&short).map(lines).collect()
 }
 
@@ -309,16 +330,17 @@ mod tests {
         assert_eq!(keep_ends("projects-from-the-old-laptop/photos-original/", 24), "…laptop/photos-original/");
         let alone = |names: &[String]| names.iter().map(|n| (n.clone(), String::new())).collect::<Vec<_>>();
         let alike = ["backup-of-database-2024-01-15.tar.gz", "backup-of-database-2024-02-15.tar.gz", "other"].map(String::from);
-        let shown = in_full(&alone(&alike), 23, 0, keep_both);
+        let shown = in_full(&alone(&alike), (23, 23), 0, keep_both);
         assert_eq!(shown[2], ["other"]);
         assert_eq!((shown[0].concat(), shown[1].concat()), (alike[0].clone(), alike[1].clone()));
         let long = ["the-first-of-two-long-names.txt", "another-long-name-here.txt"].map(String::from);
-        assert_eq!(in_full(&alone(&long), 20, 4, keep_both).iter().map(|n| n.concat()).collect::<Vec<_>>(), long);
-        assert_eq!(in_full(&alone(&long), 20, 3, keep_both), long.each_ref().map(|n| vec![keep_both(n, 20)]));
+        assert_eq!(in_full(&alone(&long), (20, 20), 4, keep_both).iter().map(|n| n.concat()).collect::<Vec<_>>(), long);
+        assert_eq!(in_full(&alone(&long), (20, 20), 3, keep_both), long.each_ref().map(|n| vec![keep_both(n, 20)]));
         // A date takes nothing away from the name.
         let twins = ["  12-20 09:14", "  12-21 10:20"].map(|date| ("one/two/three/final-cut/".to_owned(), date.to_owned()));
-        assert_eq!(in_full(&twins, 24, 0, keep_ends)[0], ["one/two/three/final-cut/", "  12-20 09:14"]);
-        assert_eq!(in_full(&twins, 20, 0, keep_ends)[1], ["one/two/…/final-cut/", "  12-21 10:20"]);
-        assert_eq!(in_full(&twins, 40, 0, keep_ends)[1], ["one/two/three/final-cut/  12-21 10:20"]);
+        assert_eq!(in_full(&alone(&long), (5, 60), 9, keep_both)[0].iter().map(|l| width(l)).collect::<Vec<_>>(), [5, width(&long[0]) - 5]);
+        assert_eq!(in_full(&twins, (24, 24), 0, keep_ends)[0], ["one/two/three/final-cut/", "  12-20 09:14"]);
+        assert_eq!(in_full(&twins, (20, 20), 0, keep_ends)[1], ["one/two/…/final-cut/", "  12-21 10:20"]);
+        assert_eq!(in_full(&twins, (40, 40), 0, keep_ends)[1], ["one/two/three/final-cut/  12-21 10:20"]);
     }
 }

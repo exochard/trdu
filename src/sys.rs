@@ -540,6 +540,13 @@ impl ExtentMap {
     }
 }
 
+/// Makes the terminal the standard input.
+pub fn keys_from_terminal() -> io::Result<()> {
+    let terminal = std::fs::File::open("/dev/tty")?;
+    // SAFETY: both are open, and nothing here holds on to the old standard input.
+    if unsafe { libc::dup2(terminal.as_raw_fd(), libc::STDIN_FILENO) } < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

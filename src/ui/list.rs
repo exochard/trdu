@@ -48,6 +48,10 @@ impl App {
     pub(crate) fn list(&mut self) {
         let mut rows = if self.shelf.is_some() { self.on_the_shelf() } else if self.flat { self.below() } else { self.tree.children(self.dir).filter(|(i, e)| self.wanted(*i, e)).map(|(i, _)| i).collect() };
         self.more = 0;
+        self.grown = match &self.since {
+            Some(since) if !self.flat && self.shelf.is_none() => since.grown(&self.tree, self.dir),
+            _ => Default::default(),
+        };
         if self.flat && rows.len() > FLAT_ROWS {
             self.more = rows.len() - FLAT_ROWS;
             rows.select_nth_unstable_by(FLAT_ROWS, |a, b| self.order(*a, *b));
@@ -55,12 +59,17 @@ impl App {
         }
         // The place in the tree differs from scan to scan, the path does not.
         rows.sort_unstable_by(|a, b| self.order(*a, *b).then_with(|| self.tree.path(*a).cmp(&self.tree.path(*b))));
-        let largest = rows.iter().map(|i| self.tree.disk(self.tree.entry(*i))).max().unwrap_or(0);
-        self.of_rows = (largest, rows.iter().any(|i| self.has_remark(*i, self.tree.frees(*i))));
         self.rows = rows;
+        self.measure();
         self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
         self.levels = self.way_here();
         self.sum_up();
+    }
+
+    /// See `App::of_rows`.
+    pub(super) fn measure(&mut self) {
+        let largest = self.rows.iter().map(|i| self.tree.disk(self.tree.entry(*i))).max().unwrap_or(0);
+        self.of_rows = (largest, self.rows.iter().any(|i| self.has_note(*i)));
     }
 
     fn way_here(&self) -> Vec<Level> {
@@ -107,12 +116,27 @@ impl App {
         rows
     }
 
+    /// Is it shown how much the rows have grown?
+    pub(super) fn compares(&self) -> bool {
+        self.since.is_some() && !self.flat && self.shelf.is_none()
+    }
+
+    pub(super) fn grew(&self, i: Item) -> i64 {
+        self.grown.0.get(&i).copied().unwrap_or(0)
+    }
+
+    /// Nothing says how much each file of the long list has grown, so that is by size then.
+    pub(super) fn sorted(&self) -> Sort {
+        if self.since.is_some() && !self.compares() && self.sort == Sort::Frees { Sort::Size } else { self.sort }
+    }
+
     fn order(&self, a: Item, b: Item) -> Ordering {
         let (x, y) = (self.tree.entry(a), self.tree.entry(b));
-        let (sort, reverse, dirs_first) = if self.simple { (Sort::Size, false, false) } else { (self.sort, self.reverse, self.dirs_first) };
+        let (sort, reverse, dirs_first) = if self.simple { (if self.compares() { Sort::Frees } else { Sort::Size }, false, false) } else { (self.sorted(), self.reverse, self.dirs_first) };
         let by = match sort {
             Sort::Name => Ordering::Equal,
             Sort::Size => self.size(y).cmp(&self.size(x)),
+            Sort::Frees if self.compares() => self.grew(b).cmp(&self.grew(a)).then_with(|| self.size(y).cmp(&self.size(x))),
             Sort::Frees => self.tree.frees(b).cmp(&self.tree.frees(a)),
             Sort::Items => self.item_count(y).cmp(&self.item_count(x)),
             Sort::Date => match &self.shelf {

@@ -49,6 +49,21 @@ to the folder you are in: each one is the blue part of the strip above, enlarged
 `≥` and `≤` mean at least and at most. Without root, btrfs does not say whether a snapshot or a
 file outside the scan holds the data too.
 
+## Saved scans
+
+```
+trdu -o monday.json ~          # save a scan
+trdu --since monday.json ~     # what grew since then
+trdu -f monday.json            # open it again
+```
+
+With `--since` and `-o` on the same file, one command shows what grew since the last time and saves the
+scan for the next.
+
+`--since` puts what grew most first, in the list and in every folder you open. The files are in
+ncdu's JSON format: `ncdu -f` opens them, and trdu opens what `ncdu -o` wrote. `trdu -o - ~` writes
+the JSON to a pipe. A saved scan can be looked at, and nothing in it can be deleted.
+
 ## Deleting
 
 `d` asks before anything goes. The question names what goes, what that **Frees**, what **Stays**

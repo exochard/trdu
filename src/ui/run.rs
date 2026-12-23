@@ -24,6 +24,7 @@ use crate::delete::{self, Answer, Base, Victim, reason};
 use crate::look;
 use crate::scan::{self, Options, scan, scan_at};
 use crate::sys;
+use crate::saved::Since;
 use crate::text;
 use crate::trash::{self, Moved};
 use crate::tree::{Item, ROOT, Tree};
@@ -41,7 +42,7 @@ const FAR: Duration = Duration::from_secs(2);
 ///
 /// Read-only once is without deleting, twice also without a shell. Without `simple` the view is
 /// the one used last, and at first the simple one.
-pub fn run(path: &Path, opt: &Options, read_only: u8, simple: Option<bool>) -> io::Result<()> {
+pub fn run(path: &Path, saved: Option<Tree>, since: Option<Since>, opt: &Options, read_only: u8, simple: Option<bool>) -> io::Result<()> {
     let mut terminal = open_terminal()?;
     // After a crash too.
     let hook = std::panic::take_hook();
@@ -49,7 +50,7 @@ pub fn run(path: &Path, opt: &Options, read_only: u8, simple: Option<bool>) -> i
         let _ = execute!(io::stdout(), DisableBracketedPaste);
         hook(info);
     }));
-    let result = start(&mut terminal, path, opt, read_only, simple);
+    let result = start(&mut terminal, path, saved, since, opt, read_only, simple);
     // The terminal may be gone, which is no reason to crash.
     let _ = close_terminal();
     if result.is_err() {
@@ -103,9 +104,15 @@ fn plain_file(path: &Path, how: &mut OpenOptions) -> io::Result<File> {
     if file.metadata()?.is_file() { Ok(file) } else { Err(io::ErrorKind::Unsupported.into()) }
 }
 
-fn start(terminal: &mut DefaultTerminal, path: &Path, opt: &Options, read_only: u8, simple: Option<bool>) -> io::Result<()> {
-    let mut app = App::new(work_shown(terminal, None, whole(path), "q quit", |p| scan(path, opt, p))?, read_only > 0);
-    app.shell = read_only < 2;
+fn start(terminal: &mut DefaultTerminal, path: &Path, saved: Option<Tree>, since: Option<Since>, opt: &Options, read_only: u8, simple: Option<bool>) -> io::Result<()> {
+    let mut app = match saved {
+        Some(tree) => App::of_saved(tree),
+        None => App::new(work_shown(terminal, None, whole(path), "q quit", |p| scan(path, opt, p))?, read_only > 0),
+    };
+    app.shell &= read_only < 2;
+    if let Some(since) = since {
+        app.compare(since);
+    }
     app.show_simple(simple.unwrap_or_else(|| last_view().is_none_or(|view| view.trim() != "advanced")));
     browse(terminal, &mut app, opt)?;
     // Freeing millions of entries one by one only delays the exit.

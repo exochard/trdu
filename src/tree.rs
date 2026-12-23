@@ -33,6 +33,8 @@ pub mod flag {
     pub const UNCHECKED: u16 = 256;
     /// A program has it open, so a delete frees nothing before that program closes it.
     pub const OPEN: u16 = 1024;
+    /// With `SKIPPED`: left out by a pattern, in a scan that ncdu saved.
+    pub const EXCLUDED: u16 = 4096;
     /// Another file has its name since the scan. That one cannot be deleted unseen.
     pub const REPLACED: u16 = 2048;
 }

@@ -16,6 +16,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::delete::{Base, Outcome, Victim, reason};
 use crate::filter::Filter;
 use crate::look::Seen;
+use crate::saved::Since;
 use crate::text;
 use crate::sys::Space;
 use crate::trash::{Bins, Moved};
@@ -172,6 +173,11 @@ pub struct App {
     pub(crate) simple: bool,
     /// The size of the largest row, and whether one of them frees less than its size.
     pub(crate) of_rows: (u64, bool),
+    /// The scan to compare with, and how much the rows and their folder have grown since.
+    pub(crate) since: Option<Since>,
+    pub(crate) grown: (HashMap<Item, i64>, i64),
+    /// This scan was saved, by whom and where nobody knows. It is only looked at.
+    pub(crate) saved: bool,
     /// `b` may start a shell.
     pub(crate) shell: bool,
     pub bins: Bins,
@@ -187,6 +193,15 @@ pub struct App {
 
 impl App {
     pub fn new(tree: Tree, read_only: bool) -> Self {
+        Self::of(tree, read_only, false)
+    }
+
+    /// Of a scan that was saved. It is only looked at, and the disk is not asked about anything.
+    pub fn of_saved(tree: Tree) -> Self {
+        Self::of(tree, true, true)
+    }
+
+    fn of(tree: Tree, read_only: bool, saved: bool) -> Self {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let mut app = Self {
             tree,
@@ -214,6 +229,9 @@ impl App {
             marked: Together::default(),
             with_all: HashMap::new(),
             of_rows: (0, false),
+            since: None,
+            grown: Default::default(),
+            saved,
             goes: Vec::new(),
             moves: false,
             dialog: None,
@@ -224,7 +242,7 @@ impl App {
             about: None,
             read_only,
             simple: false,
-            shell: true,
+            shell: !saved,
             bins: Bins::of_user(),
             undo: Vec::new(),
             shelf: None,
@@ -256,7 +274,7 @@ impl App {
 
     /// True while the selected item shares data and nobody has looked up with whom.
     pub fn wants_about(&self) -> bool {
-        !self.simple && self.selected().is_some_and(|i| self.about.as_ref().is_none_or(|a| a.item != i))
+        !self.simple && !self.saved && self.selected().is_some_and(|i| self.about.as_ref().is_none_or(|a| a.item != i))
     }
 
     pub fn explain(&mut self) {
@@ -300,6 +318,10 @@ impl App {
     /// Looks at the free space again. True if the screen now shows another number.
     pub(crate) fn space_changed(&mut self) -> bool {
         use std::os::unix::ffi::OsStrExt;
+        if self.saved {
+            self.space = None;
+            return false;
+        }
         let path = std::ffi::CString::new(self.tree.full_path(self.space_of()).as_os_str().as_bytes()).ok();
         // Without any trash there is no disk to speak of.
         let nowhere = self.shelf.as_ref().is_some_and(|shelf| shelf.first().is_none());
@@ -431,6 +453,13 @@ impl App {
         }
     }
 
+    /// Shows what grew since an older scan, that first.
+    pub fn compare(&mut self, since: Since) {
+        self.since = Some(since);
+        self.sort = Sort::Frees;
+        self.list();
+    }
+
     /// Changes the view. The folder, the selected item, the marks and the filter stay.
     pub fn show_simple(&mut self, simple: bool) {
         self.simple = simple;
@@ -442,6 +471,7 @@ impl App {
         if let Some(i) = here.filter(|i| self.flat && self.more > 0 && self.selected() != Some(*i)) {
             self.rows.push(i);
             self.more -= 1;
+            self.measure();
             self.select(i);
         }
     }
@@ -463,6 +493,10 @@ impl App {
                 }
                 _ => {}
             }
+        }
+        if self.saved && matches!(key.code, KeyCode::Delete | KeyCode::Char('d' | 'z' | 'T' | 'r' | 'b' | 'D' | ' ' | '*')) {
+            self.message = Some("Saved scan".into());
+            return Action::None;
         }
         match key.code {
             KeyCode::Char('v') => self.show_simple(!self.simple),

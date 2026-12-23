@@ -121,6 +121,27 @@ fn the_first_strip_names_the_folder() {
     }
 }
 
+/// Also on a disk with next to nothing on it.
+#[test]
+fn the_first_strip_names_the_folder_on_an_empty_disk() {
+    let Some(at) = common::place_to_delete("screen-empty-disk") else { return };
+    let folder = at.join("scanned-folder");
+    fs::create_dir(&folder).unwrap();
+    if !common::mount(None, &folder) {
+        return;
+    }
+    fs::write(folder.join("x"), [7; 5000]).unwrap();
+    let mut s = Screen { app: App::new(scan(&folder, &Options::default(), &Progress::default()).unwrap(), false), root: PathBuf::new(), size: (100, 24) };
+    for width in 24..200 {
+        let text = s.show(width, 24);
+        let strip = text.lines().nth(1).unwrap();
+        assert!(!strip.contains("more") && (width < 40 || strip.contains("sc")), "{width}: {strip}");
+    }
+    drop(s);
+    common::unmount(&folder);
+    fs::remove_dir_all(at).unwrap();
+}
+
 /// Red says what goes, wherever the cursor is, until it is gone.
 #[test]
 fn what_goes_is_red() {
@@ -406,7 +427,7 @@ fn the_question_tells_items_apart() {
                 let text = s.show(width, height);
                 if text.contains("  delete  ") && !text.contains("and 1 more") {
                     let rows: Vec<&str> = text.lines().map(|l| l.trim_matches('"').trim()).collect();
-                    let joined: String = rows.iter().flat_map(|l| l.split("  ").filter(|part| !part.contains("iB"))).map(str::trim).collect();
+                    let joined: String = rows.iter().flat_map(|l| l.split("  ").filter(|part| !part.contains("iB") && !part.trim().starts_with("frees "))).map(str::trim).collect();
                     let end = |name: &str| name.rsplit(['/', '-']).next().unwrap().to_owned();
                     let whole = |name: &str| joined.contains(name.rsplit('/').next().unwrap()) || joined.contains(&format!("{}/", end(name)));
                     assert!(whole(a) && whole(b) || joined.contains("01-15") && joined.contains("02-15"), "{width}x{height} {a} {b}\n{text}");
@@ -700,6 +721,17 @@ fn keys_of_the_other_view_say_so() {
     }
 }
 
+/// What is hidden is not listed, and still there.
+#[test]
+fn a_folder_with_hidden_things_is_not_empty() {
+    let mut s = Screen::new("not-empty", false);
+    fs::rename(s.root.join("mid/node_modules"), s.root.join("mid/.modules")).unwrap();
+    s.app = App::new(scan(&s.root, &Options::default(), &Progress::default()).unwrap(), false);
+    s.press("ej");
+    let text = s.show(220, 24);
+    assert!(text.contains("1 hidden") && !text.contains("Empty"), "{text}");
+}
+
 /// A row of the simple view, and its bar: a line and a colour for every half cell.
 fn row_and_bar(s: &mut Screen, name: &str) -> (String, Vec<(char, Color)>) {
     let mut t = Terminal::new(TestBackend::new(100, 24)).unwrap();
@@ -980,7 +1012,7 @@ fn switching_the_view_keeps_the_file_in_a_flat_list() {
 /// The names in a question without the sizes, and all lines of one name together.
 fn names_asked_about(text: &str) -> String {
     let rows = text.lines().map(|l| l.trim_matches('"').trim());
-    rows.flat_map(|l| l.split("  ").filter(|part| !part.contains("iB"))).map(str::trim).collect()
+    rows.flat_map(|l| l.split("  ").filter(|part| !part.contains("iB") && !part.trim().starts_with("frees "))).map(str::trim).collect()
 }
 
 /// Two folders with the same names in them: the question says which one it is about, or it cannot
@@ -1058,10 +1090,13 @@ fn the_simple_question_cuts_no_name_without_need() {
     let names = ["2019-summer-in-greece-ORIGINALS", "2023-summer-in-sicily-copies"].map(|n| format!("holiday-photos-from-the-camera-of-anna-{n}.zip"));
     for (n, kib) in names.iter().zip([900, 800]) {
         fs::write(r.join(n), vec![7; kib << 10]).unwrap();
+        fs::File::open(r.join(n)).unwrap().sync_all().unwrap();
     }
+    // Beside this one stands what it frees.
+    fs::hard_link(r.join(&names[1]), r.join("mid/kept")).unwrap();
     s.app = App::new(scan(&r, &Options::default(), &Progress::default()).unwrap(), false);
     s.press("  ");
-    for (width, height) in (56..=120).step_by(4).flat_map(|w| [20, 24, 30].map(|h| (w, h))) {
+    for (width, height) in (40..=120).step_by(4).flat_map(|w| [20, 24, 30].map(|h| (w, h))) {
         let asked = [false, true].map(|simple| {
             s.app.show_simple(simple);
             s.show(width, height);

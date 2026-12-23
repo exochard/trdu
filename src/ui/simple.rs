@@ -103,7 +103,7 @@ fn note(buf: &mut Buffer, row: Rect, y: u16, said: &str) {
     let area = Rect { width: row.width - 1, ..row };
     right(buf, area, y, row.x, said, SOFT);
     let number = said.strip_prefix("frees ").unwrap_or(said);
-    if number.starts_with(|c: char| c.is_ascii_digit() || "≤≥".contains(c)) {
+    if number.starts_with(|c: char| c.is_ascii_digit() || "≤≥+-".contains(c)) {
         right(buf, area, y, row.x, number, PLAIN.fg(Color::Reset));
     }
 }
@@ -147,6 +147,9 @@ impl App {
         let (dir, asks) = (self.space_of(), matches!(self.dialog, Some(Dialog::Confirm { .. })));
         let t = self.totals_of(dir);
         let (mut size, (free, style)) = (text::disk(t.disk, t.at_most), self.free_after());
+        if self.compares() && self.grown.1 != 0 {
+            size = format!("{size}  {}", text::grown(self.grown.1));
+        }
         let found = match self.note() {
             note if note.is_empty() || asks => String::new(),
             // The list says that too.
@@ -191,6 +194,7 @@ impl App {
         for (at, ((n, i), y)) in visible.into_iter().zip(list.y..list.bottom()).enumerate() {
             let name = paths.get(at).cloned().unwrap_or_else(|| self.short_name(i, self.name_room(i, &c, most)));
             let x = self.simple_row(buf, Rect { y, height: 1, ..list }, (i, &name), &c, most, n == self.cursor);
+            let end = if self.has_note(i) { end } else { list.right() - 1 };
             self.was_in(buf, (x + 2, folders), y, end, i, true);
         }
     }
@@ -209,7 +213,11 @@ impl App {
         let style = if goes { style.fg(Color::Red) } else { style };
         let slash = if e.is_dir() { "/" } else { "" };
         let (x, _) = buf.set_stringn(row.x + NAME, y, format!("{name}{slash}"), (row.width - NAME) as usize, style);
-        note(buf, row, y, &self.remark(i, (frees, maybe), c.note_width));
+        let said = match text::grown(self.grew(i)) {
+            grew if !grew.is_empty() && c.note_width > 0 => grew,
+            _ => self.remark(i, (frees, maybe), c.note_width),
+        };
+        note(buf, row, y, &said);
         if here {
             cursor(buf, y, (row.x + NAME, x), goes);
         }
@@ -253,7 +261,10 @@ impl App {
         let hidden = |i: Item| !self.show_hidden && !self.simple && self.tree.name(i).as_encoded_bytes().starts_with(b".");
         let mut inside: Vec<(u64, Item)> = self.tree.children(e.dir).filter(|(i, _)| !hidden(*i)).map(|(i, e)| (self.size(e), i)).collect();
         if inside.is_empty() {
-            if errors == 0 {
+            let hidden = self.tree.children(e.dir).count();
+            if hidden > 0 {
+                buf.set_string(inner.x, inner.y, format!("{} hidden", text::count(hidden as u64)), SOFT);
+            } else if errors == 0 {
                 buf.set_string(inner.x, inner.y, "Empty", SOFT);
             }
             return;
@@ -298,7 +309,7 @@ impl App {
             return c.name_width;
         }
         let bar = if c.bar_width > 0 { c.bar_width + 2 } else { 0 };
-        let note = if c.note_width > 0 && !self.has_remark(i, self.frees_here(i)) { c.note_width + 2 } else { 0 };
+        let note = if c.note_width > 0 && !self.has_note(i) { c.note_width + 2 } else { 0 };
         c.name_width + bar + note
     }
 
@@ -317,7 +328,12 @@ impl App {
         text::keep_both(&self.name_of(i), (room as usize).saturating_sub(self.tree.entry(i).is_dir() as usize))
     }
 
-    pub(super) fn has_remark(&self, i: Item, (frees, _): (u64, u64)) -> bool {
+    /// Is there something at the right end of its row?
+    pub(super) fn has_note(&self, i: Item) -> bool {
+        self.grew(i) != 0 || self.has_remark(i, self.tree.frees(i))
+    }
+
+    fn has_remark(&self, i: Item, (frees, _): (u64, u64)) -> bool {
         let e = self.tree.entry(i);
         e.has(flag::SKIPPED) || e.has(flag::UNREADABLE) || text::matters(frees, self.tree.disk(e))
     }
@@ -327,6 +343,7 @@ impl App {
         let e = self.tree.entry(i);
         match () {
             _ if columns == 0 || !self.has_remark(i, (frees, maybe)) => String::new(),
+            _ if e.has(flag::EXCLUDED) => "excluded".into(),
             _ if e.has(flag::SKIPPED) => "other mount".into(),
             _ if e.has(flag::UNREADABLE) => "unreadable".into(),
             _ => frees_in(columns, frees, maybe),
@@ -349,12 +366,12 @@ impl App {
         // the names, a free line, and what comes of it.
         let free = (area.height as usize).saturating_sub(3 + folder.len() + end.len());
         let shorten = |name: &str, columns| if name.trim_end_matches('/').contains('/') { text::keep_ends(name, columns) } else { text::keep_both(name, columns) };
-        let names = text::in_full(&victims.iter().map(name).collect::<Vec<_>>(), room, free, shorten);
+        // A note is only beside the first line of a name.
+        let rest_room = area.width.saturating_sub(NAME + 1).max(1) as usize;
+        let names = text::in_full(&victims.iter().map(name).collect::<Vec<_>>(), (room, rest_room), free, shorten);
         let all: usize = names.iter().map(Vec::len).sum();
         // One line says how many more there are.
         let shown = if all > free { text::fitting_in(&names, free.saturating_sub(1)) } else { names.len() };
-        // A note is only beside the first line of a name.
-        let rest_room = area.width.saturating_sub(NAME + 1) as usize;
         let fits = names[..shown].iter().all(|name| name.iter().enumerate().all(|(n, part)| text::width(part) <= if n == 0 { room } else { rest_room }));
         if shown == 0 || area.width < 40 || !fits {
             window(buf, area, "Delete", "Esc cancel", Color::Red, vec![Line::raw("Window too small")]);

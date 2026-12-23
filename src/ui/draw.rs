@@ -305,7 +305,7 @@ impl App {
                 Some(n) => {
                     let follows = *n == 0 || above == Some(Some(n - 1));
                     self.title(buf, inner, y, *n, !follows);
-                    self.strip(buf, Rect { y: y + 1, height: 1, ..inner }, &self.blocks(*n));
+                    self.strip(buf, Rect { y: y + 1, height: 1, ..inner }, &self.blocks(*n), if inner.width < 40 { 3 } else { 7 });
                 }
             }
             above = Some(*at);
@@ -317,7 +317,10 @@ impl App {
     fn title(&self, buf: &mut Buffer, area: Rect, y: u16, n: usize, whole: bool) {
         let level = &self.levels[n];
         let t = self.totals_of(level.dir);
-        let size = if self.apparent { text::size(t.apparent) } else { text::disk(t.disk, t.at_most) };
+        let mut size = if self.apparent { text::size(t.apparent) } else { text::disk(t.disk, t.at_most) };
+        if n + 1 == self.levels.len() && self.compares() && self.grown.1 != 0 {
+            size = format!("{size}  {}", text::grown(self.grown.1));
+        }
         let note = if n + 1 == self.levels.len() { self.note() } else { String::new() };
         let room = (area.width as usize).saturating_sub(text::width(&size) + text::width(&note) + 4);
         let name = match n {
@@ -374,7 +377,7 @@ impl App {
             part(name, self.here.1, HERE),
             part("free".into(), space.free + space.reserved, PLAIN),
         ];
-        self.strip(buf, Rect { y: y + 1, height: 1, ..area }, &blocks);
+        self.strip(buf, Rect { y: y + 1, height: 1, ..area }, &blocks, 2);
     }
 
     /// Free space, now and after a delete of what is marked or asked about.
@@ -424,15 +427,14 @@ impl App {
     }
 
     /// Names side by side, each with a line as long as its part of the sum.
-    /// The ones too narrow for their names share the last block, which has room for its own.
-    fn strip(&self, buf: &mut Buffer, area: Rect, blocks: &[Part]) {
+    /// The ones too narrow for `least` columns of their names share the last block, which has room for its own.
+    fn strip(&self, buf: &mut Buffer, area: Rect, blocks: &[Part], least: u16) {
         let sum: u64 = blocks.iter().map(|b| b.size).sum();
         if sum == 0 {
             return;
         }
         let column = |v: u64| (v as f64 / sum as f64 * area.width as f64).round() as u16;
         let starts: Vec<u16> = blocks.iter().scan(0, |before, b| Some(column(std::mem::replace(before, *before + b.size)))).collect();
-        let least = if area.width < 40 { 3 } else { 7 };
         let needs = |name: &str| width(name).min(least) + 1;
         let label = |n: usize| if n + 1 == blocks.len() { blocks[n].name.to_string() } else { format!("{} more", text::count((blocks.len() - n) as u64)) };
         let last = |n: usize| starts[n].min(area.width.saturating_sub(needs(&label(n))));
@@ -471,7 +473,7 @@ impl App {
     fn heads(&self, buf: &mut Buffer, list: Rect) {
         let c = self.columns(list.width);
         let mut head = |x: u16, columns: u16, name: &str, sort: Sort| {
-            let active = self.sort == sort;
+            let active = self.sorted() == sort;
             let up = self.reverse != (sort == Sort::Name);
             let arrow = if !active { "" } else if up { "↑ " } else { "↓ " };
             let label = format!("{arrow}{name}");
@@ -479,7 +481,7 @@ impl App {
         };
         head(c.size, 11, if self.apparent { "Apparent" } else { "On disk" }, Sort::Size);
         if c.frees > 0 {
-            head(c.frees, 12, "Frees", Sort::Frees);
+            head(c.frees, 12, if self.compares() { "Grew" } else { "Frees" }, Sort::Frees);
         }
         if c.items > 0 {
             head(c.items, 7, "Items", Sort::Items);
@@ -564,7 +566,11 @@ impl App {
         sized(buf, area.x + c.size, y, 11, &shown, weight(size));
         if c.frees > 0 {
             let (certain, maybe) = frees;
-            sized(buf, area.x + c.frees, y, 12, &text::frees(certain, maybe), weight(if certain == 0 { maybe } else { certain }));
+            let grew = self.grew(i);
+            match self.compares() {
+                true => sized(buf, area.x + c.frees, y, 12, &text::grown(grew), weight(grew.unsigned_abs())),
+                false => sized(buf, area.x + c.frees, y, 12, &text::frees(certain, maybe), weight(if certain == 0 { maybe } else { certain })),
+            }
         }
         if c.percent > 0 {
             buf.set_string(area.x + c.percent, y, format!("{:>5.1}%", size as f64 * 100.0 / whole as f64), SOFT);
@@ -863,7 +869,7 @@ impl App {
         // Frees, a free line and the buttons are in every answer.
         let extra = answer.len() - 3;
         let left = (area.height as usize).saturating_sub(6 + extra);
-        let names = text::in_full(&paths, room.saturating_sub(12).max(1), left, text::keep_ends);
+        let names = text::in_full(&paths, (room.saturating_sub(12).max(1), room.saturating_sub(12).max(1)), left, text::keep_ends);
         let shown = if victims.len() == 1 { left.min(1) } else { text::fitting_in(&names[..victims.len().min(8)], left) };
         let taken: usize = names[..shown].iter().map(Vec::len).sum();
         let spare = (area.height as usize).saturating_sub(taken + (victims.len() > shown) as usize + extra + 4);
@@ -950,7 +956,10 @@ impl App {
         let path = self.tree.full_path(i.dir);
         let kind = match e {
             e if e.is_dir() => "folder".to_owned(),
+            e if e.has(flag::EXCLUDED) => "excluded".into(),
             e if e.has(flag::SKIPPED) => "other mount".into(),
+            // The one that is there now may be another.
+            e if e.has(flag::SPECIAL) && self.saved => "symlink, socket, pipe or device".into(),
             e if e.has(flag::SPECIAL) => match std::fs::read_link(path.join(self.tree.name(i))) {
                 Ok(to) => format!("symlink to {}", text::name(to.as_os_str())),
                 Err(_) => "socket, pipe or device".into(),

@@ -5,6 +5,7 @@ pub mod delete;
 pub mod filter;
 pub mod look;
 pub mod mounts;
+pub mod saved;
 pub mod scan;
 pub mod sys;
 pub mod text;
