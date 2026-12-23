@@ -24,9 +24,10 @@ exits. `trdu --help` has the other options.
 ## Use
 
 trdu starts in the simple view: what takes space, the largest first, and what deleting it frees.
-The light part of a block comes back, the middle one may, and the dark one stays because other
-files share it. `v` opens the advanced view and goes back again, and the next start has the view
-you used last. `--simple` and `--advanced` choose one for that run.
+Where a delete frees less than the size, the row says so, and the thin part of its bar is what
+other files share. In a wide window a frame at the right shows what is in the selected
+folder. `v` opens the advanced view and goes back again, and the next start has the view you used
+last. `--simple` and `--advanced` choose one for that run.
 
 | In both views | |
 | --- | --- |
@@ -37,7 +38,7 @@ you used last. `--simple` and `--advanced` choose one for that run.
 | `r`, `?`, `q` | scan again, all keys, quit |
 
 The advanced view has the columns and keys of ncdu. The strips at its top lead from the whole disk
-to the folder you are in: each one is the yellow block of the strip above, enlarged.
+to the folder you are in: each one is the blue part of the strip above, enlarged.
 
 | In the advanced view | |
 | --- | --- |

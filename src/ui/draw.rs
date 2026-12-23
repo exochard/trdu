@@ -1,9 +1,8 @@
-//! Drawing. At the top a strip for every folder on the way here, each one the marked block
+//! Drawing. At the top a strip for every folder on the way here, each one the blue part
 //! of the strip above it, enlarged. Below them the list.
 //!
-//! Three colours mean something: yellow is where you are, red is what a delete takes, dark
-//! is data that stays because other files share it. Yellow and red are only ever a ground
-//! for text, so they can be read on dark and light terminals.
+//! The colours are those the terminal has for blue and red, so they suit its ground: blue is where
+//! you are, red is what a delete takes. What a bar says is in its line, not in its colour.
 
 use std::collections::HashSet;
 
@@ -88,10 +87,9 @@ const HELP: [(&str, Keys); 5] = [
 const SIGNS: (&str, Keys) = (
         "Signs",
         &[
-            ("yellow", "the way here"),
+            ("blue", "the way here"),
             ("red", "marked, or about to go"),
-            ("dark", "stays, shared with other files"),
-            ("both", "stays, on the way here"),
+            ("━  ╍  ─", "bar: frees, may free, stays shared"),
             ("≤  ≥", "at most, at least"),
             ("", "shared data counts in each folder, once in the total"),
             ("*", "marked"),
@@ -123,22 +121,40 @@ pub(super) fn help_of(trash: bool) -> &'static [(&'static str, Keys)] {
 pub(super) const SOFT: Style = Style::new().fg(Color::Indexed(245));
 pub(super) const BOLD: Style = Style::new().add_modifier(Modifier::BOLD);
 pub(super) const PLAIN: Style = Style::new();
-const YELLOW: Color = Color::Indexed(220);
-const RED: Color = Color::Indexed(160);
-const HERE: [Style; 2] = [Style::new().fg(Color::Indexed(16)).bg(YELLOW), Style::new().fg(Color::Indexed(16)).bg(Color::Indexed(136))];
-const GOES: [Style; 2] = [Style::new().fg(Color::Indexed(231)).bg(RED), Style::new().fg(Color::Indexed(231)).bg(Color::Indexed(88))];
-const REST: [Style; 2] = [Style::new().fg(Color::Indexed(255)).bg(Color::Indexed(240)), Style::new().fg(Color::Indexed(252)).bg(Color::Indexed(236))];
+/// Lines of a strip and of a bar: where you are, what a delete takes, and all else.
+const HERE: Style = BOLD.fg(Color::Blue);
+const GOES: Style = BOLD.fg(Color::Red);
+const REST: Style = SOFT;
+/// A bar, from left to right: frees, may free, stays.
+pub(super) const LINES: [&str; 3] = ["━", "╍", "─"];
 
 const MIB: u64 = 1 << 20;
-const GIB: u64 = 1 << 30;
 
-/// Large sizes stand out, small ones step back.
-fn weight(bytes: u64, color: Color) -> Style {
-    match bytes {
-        0..MIB => SOFT,
-        MIB..GIB => Style::new().fg(color),
-        _ => Style::new().fg(color).add_modifier(Modifier::BOLD),
+/// Small sizes step back.
+pub(super) fn weight(bytes: u64) -> Style {
+    if bytes < MIB { SOFT } else { PLAIN.fg(Color::Reset) }
+}
+
+/// The length of a bar in half cells.
+pub(super) fn halves(size: u64, most: u64, width: u16) -> u16 {
+    ((size as f64 / most.max(1) as f64 * width as f64 * 2.).round() as u16).min(width * 2)
+}
+
+/// A line as long as a size, to half a cell.
+pub(super) fn bar(buf: &mut Buffer, (x, y): (u16, u16), width: u16, (size, frees, maybe): (u64, u64, u64), most: u64, color: Color) {
+    let full = halves(size, most, width);
+    let (certain, likely) = (halves(frees, most, width), halves(frees + maybe, most, width));
+    for at in (0..full).step_by(2) {
+        let part = if at < certain { 0 } else if at < likely { 1 } else { 2 };
+        let line = if at + 1 < full { LINES[part] } else { ["╸", "╸", "╴"][part] };
+        buf.set_string(x + at / 2, y, line, if part == 2 { SOFT } else { PLAIN.fg(color) });
     }
+}
+
+/// The cursor: the name in reverse, in the colour of what it is, with a cell on either side.
+pub(super) fn cursor(buf: &mut Buffer, y: u16, (from, to): (u16, u16), goes: bool) {
+    let style = (if goes { GOES } else { HERE }).add_modifier(Modifier::REVERSED);
+    buf.set_style(Rect { x: from - 1, y, width: to + 1 - (from - 1), height: 1 }.intersection(buf.area), style);
 }
 
 /// A size at the right end of its column, its `≤` or `≥` in grey right before it.
@@ -183,25 +199,36 @@ struct Parts {
 struct Part<'a> {
     name: std::borrow::Cow<'a, str>,
     size: u64,
-    stays: u64,
-    colors: [Style; 2],
+    style: Style,
 }
 
 impl App {
     pub fn draw(&mut self, frame: &mut Frame) {
         self.space_changed();
-        let list = self.parts(frame.area()).list;
-        self.page = if self.simple { simple::page(frame.area(), self.rows.len()) } else { list.height.max(1) as usize };
+        let area = frame.area();
+        let list = self.parts(area).list;
+        self.page = if self.simple { simple::page(area) } else { list.height.max(1) as usize };
         self.top = self.top.min(self.rows.len().saturating_sub(self.page));
         self.top = self.top.clamp((self.cursor + 1).saturating_sub(self.page), self.cursor);
         if let Some(Dialog::Help { page, top }) = &mut self.dialog {
             let (lines, room) = match self.simple {
-                true => (simple::help_length(self.shelf.is_some()), simple::window_in(frame.area()).height.saturating_sub(2)),
+                true => (simple::help_length(self.shelf.is_some()), simple::window_in(area).height.saturating_sub(2)),
                 false => (help_of(self.shelf.is_some())[*page].1.len(), list.height),
             };
             *top = (*top).min(lines.saturating_sub(room as usize));
         }
         self.paint(frame);
+    }
+
+    /// The list, and beside it what is in the selected folder, if there is room for both.
+    pub(super) fn split(&self, area: Rect) -> (Rect, Option<Rect>) {
+        // Paths, and the folders that things in the trash were in, need all of it.
+        if self.flat || self.shelf.is_some() || area.width < if self.simple { 140 } else { 200 } {
+            return (area, None);
+        }
+        let inside = (area.width / 3).clamp(50, 64);
+        let left = area.width - inside;
+        (Rect { width: left, ..area }, Some(Rect { x: area.x + left, width: inside - 1, ..area }))
     }
 
     fn parts(&self, area: Rect) -> Parts {
@@ -222,14 +249,14 @@ impl App {
         let n = strips.len() as u16;
         let used = if n == 0 { 1 } else { n * 2 + (n - 1) * gap };
         let y = area.y + used + 1 + (area.height > 11) as u16;
-        Parts { strips, gap, list: Rect { y, height: area.bottom().saturating_sub(y + 2), ..area } }
+        Parts { strips, gap, list: Rect { y, height: area.bottom().saturating_sub(y + 2), ..self.split(area).0 } }
     }
 
     /// Where a window goes: from the strips to the last line, or everywhere if that is low.
     pub(crate) fn window_in(&self, area: Rect) -> Rect {
         let list = self.parts(area).list;
-        let below = if self.simple { simple::window_in(area) } else { Rect { y: list.y - 1, height: list.height + 2, ..list } };
-        if below.height < 7 { area } else { below }
+        let below = if self.simple { simple::window_in(self.split(area).0) } else { Rect { y: list.y - 1, height: list.height + 2, ..list } };
+        if below.height < 7 { self.split(area).0 } else { below }
     }
 
     /// Draws without moving anything, so it also works while a delete reads the tree.
@@ -237,11 +264,11 @@ impl App {
         self.asked.set(false);
         let area = frame.area();
         if area.height < 8 || area.width < 24 {
-            frame.render_widget("Window too small", area);
+            frame.render_widget("Window too small", frame.area());
             return;
         }
         if self.simple {
-            self.paint_simple(frame);
+            self.paint_simple(frame, area);
         } else {
             let buf = frame.buffer_mut();
             let parts = self.parts(area);
@@ -253,6 +280,7 @@ impl App {
             } else {
                 self.heads(buf, list);
                 self.rows_in(buf, list);
+                self.beside(buf, area, list);
                 self.about_line(buf, Rect { y: area.bottom() - 2, height: 1, ..area });
             }
             self.footer(buf, area);
@@ -336,15 +364,15 @@ impl App {
             None => text::name(self.tree.root.file_name().unwrap_or(self.tree.root.as_os_str())),
         };
         // All three stay visible with their names, however little one of them is.
-        let part = |name: String, size: u64, colors| {
+        let part = |name: String, size: u64, style| {
             let columns = width(&name).min(area.width / 4).max(5) + 4;
             let least = (space.size as f64 * columns as f64 / area.width as f64) as u64;
-            Part { name: name.into(), size: size.max(least), stays: 0, colors }
+            Part { name: name.into(), size: size.max(least), style }
         };
         let blocks = [
             part("other".into(), space.used.saturating_sub(self.here.1), REST),
             part(name, self.here.1, HERE),
-            part("free".into(), space.free + space.reserved, [SOFT; 2]),
+            part("free".into(), space.free + space.reserved, PLAIN),
         ];
         self.strip(buf, Rect { y: y + 1, height: 1, ..area }, &blocks);
     }
@@ -382,12 +410,12 @@ impl App {
             Some(Dialog::Confirm { victims, .. }) => victims.iter().map(|v| v.item).collect(),
             _ => self.goes.iter().copied().collect(),
         };
-        let colors = |i: Item| match () {
+        let style = |i: Item| match () {
             _ if self.marks.contains(&i) || goes.contains(&i) => GOES,
             _ if Some(i) == here => HERE,
             _ => REST,
         };
-        level.blocks.iter().map(|b| Part { name: self.name_of(b.item).into(), size: b.size, stays: b.stays, colors: colors(b.item) }).collect()
+        level.blocks.iter().map(|b| Part { name: self.name_of(b.item).into(), size: b.size, style: style(b.item) }).collect()
     }
 
     /// Its name alone. In the trash it is the one it had.
@@ -395,46 +423,48 @@ impl App {
         self.shelf.as_ref().map_or_else(|| text::name(self.tree.name(i)), |shelf| shelf.name(&self.tree, i).0)
     }
 
-    /// Blocks side by side, as wide as their part of the sum, one free column between them.
-    /// The ones too narrow to see share the last block.
+    /// Names side by side, each with a line as long as its part of the sum.
+    /// The ones too narrow for their names share the last block, which has room for its own.
     fn strip(&self, buf: &mut Buffer, area: Rect, blocks: &[Part]) {
         let sum: u64 = blocks.iter().map(|b| b.size).sum();
         if sum == 0 {
-            buf.set_style(area, REST[1]);
             return;
         }
         let column = |v: u64| (v as f64 / sum as f64 * area.width as f64).round() as u16;
-        let mut before = 0;
-        for (n, b) in blocks.iter().enumerate() {
-            let (from, to) = (column(before), column(before + b.size));
-            let rest = &blocks[n..];
-            if to - from < 6 && rest.len() > 1 {
-                // Yellow or red shows also when it is one of many.
-                let marked = |c: [Style; 2]| rest.iter().any(|b| b.colors == c);
-                let colors = [GOES, HERE].into_iter().find(|c| marked(*c)).unwrap_or(REST);
-                let all = Part { name: format!("{} more", text::count(rest.len() as u64)).into(), size: 1, stays: 0, colors };
-                Self::block(buf, area, from, area.width, &all);
-                return;
-            }
-            Self::block(buf, area, from, if n + 1 == blocks.len() || to >= area.width { area.width } else { to.saturating_sub(1) }, b);
-            before += b.size;
+        let starts: Vec<u16> = blocks.iter().scan(0, |before, b| Some(column(std::mem::replace(before, *before + b.size)))).collect();
+        let least = if area.width < 40 { 3 } else { 7 };
+        let needs = |name: &str| width(name).min(least) + 1;
+        let label = |n: usize| if n + 1 == blocks.len() { blocks[n].name.to_string() } else { format!("{} more", text::count((blocks.len() - n) as u64)) };
+        let last = |n: usize| starts[n].min(area.width.saturating_sub(needs(&label(n))));
+        let fits = |n: usize, end: u16| end.saturating_sub(starts[n] + 1) >= needs(&blocks[n].name);
+        // The first of those in the last block.
+        let mut n = (0..blocks.len() - 1).find(|n| !fits(*n, starts[n + 1])).unwrap_or(blocks.len() - 1);
+        while n > 0 && !fits(n - 1, last(n)) {
+            n -= 1;
         }
+        for (at, b) in blocks[..n].iter().enumerate() {
+            let end = if at + 1 == n { last(n) } else { starts[at + 1] };
+            Self::block(buf, area, starts[at], end - 1, b);
+        }
+        let rest = &blocks[n..];
+        // The way here or red shows also when it is one of many.
+        let style = [GOES, HERE].into_iter().find(|s| rest.iter().any(|b| b.style == *s)).unwrap_or(rest[0].style);
+        let all = Part { name: label(n).into(), size: 0, style };
+        Self::block(buf, area, last(n), area.width, &all);
     }
 
     fn block(buf: &mut Buffer, area: Rect, from: u16, to: u16, b: &Part) {
-        if to <= from {
-            return;
-        }
-        let columns = to - from;
-        let stays = (columns as f64 * b.stays as f64 / b.size.max(1) as f64).round() as u16;
-        let at = Rect { x: area.x + from, width: columns, ..area };
-        buf.set_style(at, b.colors[0]);
-        buf.set_style(Rect { x: at.x + columns - stays, width: stays, ..at }, b.colors[1]);
-        if columns >= 4 {
-            let room = columns as usize - 2;
-            let name = if text::width(&b.name) <= room { b.name.to_string() } else { text::keep_start(&b.name, room) };
-            let bold = if b.colors == HERE || b.colors == GOES { Modifier::BOLD } else { Modifier::empty() };
-            buf.set_string(at.x + 1, at.y, name, Style::new().add_modifier(bold));
+        let room = to.saturating_sub(from) as usize;
+        let name = if text::width(&b.name) <= room { b.name.to_string() } else { text::keep_start(&b.name, room) };
+        let (x, _) = buf.set_stringn(area.x + from, area.y, name, room, b.style);
+        // Free space has none.
+        let line = match b.style {
+            PLAIN => " ",
+            REST => LINES[2],
+            _ => LINES[0],
+        };
+        for x in x + 1..area.x + to {
+            buf.set_string(x, area.y, line, b.style.remove_modifier(Modifier::BOLD));
         }
     }
 
@@ -515,23 +545,11 @@ impl App {
         };
         for (((n, i), y), at) in visible.into_iter().zip(area.y..).zip(0..) {
             let row = Rect { y, height: 1, ..area };
-            self.one_row(buf, row, i, &c, (largest, whole), paths.get(at));
-            if n == self.cursor {
-                buf.set_style(row, Style::new().bg(Color::Indexed(238)).add_modifier(Modifier::BOLD));
-                for x in area.left()..area.right() {
-                    let cell = &mut buf[(x, y)];
-                    // The selection is dark on every terminal, so its text has to be light.
-                    cell.fg = match cell.fg {
-                        Color::Reset => Color::Indexed(255),
-                        Color::Indexed(240 | 245) => Color::Indexed(250),
-                        other => other,
-                    };
-                }
-            }
+            self.one_row(buf, row, (i, n == self.cursor), &c, (largest, whole), paths.get(at));
         }
     }
 
-    fn one_row(&self, buf: &mut Buffer, area: Rect, i: Item, c: &Columns, (largest, whole): (u64, u64), path: Option<&String>) {
+    fn one_row(&self, buf: &mut Buffer, area: Rect, (i, here): (Item, bool), c: &Columns, (largest, whole): (u64, u64), path: Option<&String>) {
         let (e, y) = (self.tree.entry(i), area.y);
         let size = self.size(e);
         let frees = self.tree.frees(i);
@@ -543,16 +561,17 @@ impl App {
         buf.set_string(area.x + 1, y, sign, style);
 
         let shown = if self.apparent { text::size(size) } else { text::disk(size, self.tree.at_most(i)) };
-        sized(buf, area.x + c.size, y, 11, &shown, weight(size, Color::Reset));
+        sized(buf, area.x + c.size, y, 11, &shown, weight(size));
         if c.frees > 0 {
             let (certain, maybe) = frees;
-            sized(buf, area.x + c.frees, y, 12, &text::frees(certain, maybe), weight(if certain == 0 { maybe } else { certain }, Color::Reset));
+            sized(buf, area.x + c.frees, y, 12, &text::frees(certain, maybe), weight(if certain == 0 { maybe } else { certain }));
         }
         if c.percent > 0 {
             buf.set_string(area.x + c.percent, y, format!("{:>5.1}%", size as f64 * 100.0 / whole as f64), SOFT);
         }
         if c.bar > 0 {
-            self.bar(buf, area.x + c.bar, y, c.bar_width, (size, frees), largest);
+            let (certain, maybe) = if self.apparent { (size, 0) } else { frees };
+            bar(buf, (area.x + c.bar, y), c.bar_width, (size, certain, maybe), largest, if marked { Color::Red } else { Color::Blue });
         }
         if c.items > 0 && e.is_dir() {
             buf.set_string(area.x + c.items, y, format!("{:>7}", text::count(self.item_count(e))), SOFT);
@@ -574,11 +593,17 @@ impl App {
             let (folder, name) = path.rfind('/').map_or(("", path.as_str()), |at| path.split_at(at + 1));
             let (x, _) = buf.set_stringn(x, y, folder, room, SOFT);
             let slash = if e.is_dir() { "/" } else { "" };
-            buf.set_stringn(x, y, format!("{name}{slash}"), (area.right() - x) as usize, style);
+            let (end, _) = buf.set_stringn(x, y, format!("{name}{slash}"), (area.right() - x) as usize, style);
+            if here {
+                cursor(buf, y, (x, end), marked);
+            }
         } else {
             let slash = if e.is_dir() { "/" } else { "" };
-            let (x, _) = buf.set_stringn(x, y, format!("{}{slash}", self.name_of(i)), room, style);
-            self.was_in(buf, (x + 2, c.folder), y, area.right() - 1, i, c.date == 0);
+            let (end, _) = buf.set_stringn(x, y, format!("{}{slash}", text::keep_both(&self.name_of(i), room.saturating_sub(slash.len()))), room, style);
+            if here {
+                cursor(buf, y, (x, end), marked);
+            }
+            self.was_in(buf, (end + 2, c.folder), y, area.right() - 1, i, c.date == 0);
         }
     }
 
@@ -608,19 +633,6 @@ impl App {
             _ => return x,
         };
         buf.set_stringn(x, y, said, room, SOFT).0 + 2
-    }
-
-    /// Three shades: a delete frees it, may free it, does not free it.
-    fn bar(&self, buf: &mut Buffer, x: u16, y: u16, width: u16, (size, (frees, maybe)): (u64, (u64, u64)), largest: u64) {
-        let cells = |v: u64| ((v as f64 / largest as f64) * width as f64).round() as usize;
-        let full = cells(size).min(width as usize);
-        let (solid, likely) = if self.apparent { (full, full) } else { (cells(frees).min(full), cells(frees + maybe).min(full)) };
-        for (from, to, color) in [(0, solid, 250), (solid, likely, 244), (likely, full, 238)] {
-            buf.set_string(x + from as u16, y, "█".repeat(to - from), Style::new().fg(Color::Indexed(color)));
-        }
-        if full == 0 && size > 0 {
-            buf.set_string(x, y, "▏", SOFT);
-        }
     }
 
     /// ncdu's column of single characters.
@@ -742,10 +754,8 @@ impl App {
                 let (title, keys) = pages[*page];
                 let line = |(k, what): &(&str, &str)| {
                     let (key, style) = match *k {
-                        "yellow" => ("     ", HERE[0]),
-                        "red" => ("     ", GOES[0]),
-                        "dark" => ("     ", REST[1]),
-                        "both" => ("     ", HERE[1]),
+                        "blue" => ("━━━", HERE),
+                        "red" => ("━━━", GOES),
                         k => (k, BOLD),
                     };
                     let pad = " ".repeat(11_usize.saturating_sub(text::width(key)));
@@ -760,7 +770,7 @@ impl App {
             }
             Some(Dialog::Info) => {
                 let Some(i) = self.selected() else { return };
-                window(buf, area, "Details", "Esc close", Color::Reset, self.details(i, label));
+                window(buf, area, "Details", "Esc close", Color::Reset, self.details(i, 68, label));
             }
             Some(Dialog::Disk { volume, here: (disk, at_most) }) => {
                 let row = |name: &str, value: String| Line::from(vec![Span::styled(format!("{name:<16}  "), SOFT), Span::raw(value)]);
@@ -911,7 +921,7 @@ impl App {
             }
         }
         let on = Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD);
-        let danger = BOLD.fg(Color::White).bg(Color::Red);
+        let danger = GOES.add_modifier(Modifier::REVERSED);
         let mut buttons = Vec::new();
         for c in Choice::ALL {
             let (name, style) = match c {
@@ -922,7 +932,8 @@ impl App {
             let style = match (c == choice, c.is_there(trash)) {
                 (true, true) => style,
                 (true, false) => SOFT.add_modifier(Modifier::REVERSED),
-                (false, true) => Style::new(),
+                (false, true) if c == Choice::Delete => PLAIN.fg(Color::Red),
+                (false, true) => PLAIN,
                 (false, false) => SOFT,
             };
             buttons.extend([Span::styled(name, style), Span::raw("   ")]);
@@ -933,7 +944,7 @@ impl App {
         lines
     }
 
-    fn details(&self, i: Item, label: impl Fn(&str, String) -> Line<'static>) -> Vec<Line<'static>> {
+    pub(super) fn details(&self, i: Item, columns: usize, label: impl Fn(&str, String) -> Line<'static>) -> Vec<Line<'static>> {
         let e = self.tree.entry(i);
         let exact = |v: u64| if v < 1000 { text::size(v) } else { format!("{}  ({} bytes)", text::size(v), text::exact(v)) };
         let path = self.tree.full_path(i.dir);
@@ -981,7 +992,7 @@ impl App {
                 if name == "Shared with" {
                     lines.push(Line::default());
                 }
-                lines.push(label(name, format!("{:>9}  {}", text::size(*size), text::keep_ends(path, 42))));
+                lines.push(label(name, format!("{:>9}  {}", text::size(*size), text::keep_ends(path, columns.saturating_sub(26)))));
                 name = "";
             }
             if about.with.len() > 4 {

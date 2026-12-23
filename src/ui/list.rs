@@ -24,8 +24,6 @@ pub(crate) struct Level {
 pub(crate) struct Block {
     pub item: Item,
     pub size: u64,
-    /// Data in it that other files share.
-    pub stays: u64,
 }
 
 /// Length of the list of largest files.
@@ -57,6 +55,8 @@ impl App {
         }
         // The place in the tree differs from scan to scan, the path does not.
         rows.sort_unstable_by(|a, b| self.order(*a, *b).then_with(|| self.tree.path(*a).cmp(&self.tree.path(*b))));
+        let largest = rows.iter().map(|i| self.tree.disk(self.tree.entry(*i))).max().unwrap_or(0);
+        self.of_rows = (largest, rows.iter().any(|i| self.has_remark(*i, self.tree.frees(*i))));
         self.rows = rows;
         self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
         self.levels = self.way_here();
@@ -68,11 +68,7 @@ impl App {
         while let Some(dir) = way.last().filter(|d| **d != ROOT) {
             way.push(self.tree.dirs[*dir as usize].parent);
         }
-        let block = |(item, e): (Item, &Entry)| {
-            let (frees, maybe) = self.tree.frees(item);
-            let stays = if self.apparent { 0 } else { self.tree.disk(e).saturating_sub(frees + maybe) };
-            Block { item, size: self.size(e), stays }
-        };
+        let block = |(item, e): (Item, &Entry)| Block { item, size: self.size(e) };
         let level = |dir: u32| {
             let mut blocks: Vec<Block> = match &self.shelf {
                 Some(_) => self.rows.iter().map(|i| block((*i, self.tree.entry(*i)))).collect(),

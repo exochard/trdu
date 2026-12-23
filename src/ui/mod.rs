@@ -170,6 +170,8 @@ pub struct App {
     pub(crate) read_only: bool,
     /// The view with only the essentials. It draws the same list, always by size.
     pub(crate) simple: bool,
+    /// The size of the largest row, and whether one of them frees less than its size.
+    pub(crate) of_rows: (u64, bool),
     /// `b` may start a shell.
     pub(crate) shell: bool,
     pub bins: Bins,
@@ -211,6 +213,7 @@ impl App {
             marks: BTreeSet::new(),
             marked: Together::default(),
             with_all: HashMap::new(),
+            of_rows: (0, false),
             goes: Vec::new(),
             moves: false,
             dialog: None,

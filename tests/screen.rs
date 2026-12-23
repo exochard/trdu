@@ -2,7 +2,6 @@
 
 mod common;
 
-use std::collections::HashSet;
 use std::fs;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
@@ -97,13 +96,13 @@ impl Screen {
     }
 }
 
-/// The ground a block of the last strip is painted on.
-fn ground(s: &mut Screen, block: &str) -> Color {
+/// The colour a name has in the last strip.
+fn strip_color(s: &mut Screen, block: &str) -> Color {
     let mut t = Terminal::new(TestBackend::new(100, 24)).unwrap();
     t.draw(|f| s.app.draw(f)).unwrap();
     let buf = t.backend().buffer();
     let line = |y| (0..100).map(|x| buf[(x, y)].symbol()).collect::<String>();
-    let find = |y: u16| line(y).find(block).map(|x| buf[(x as u16, y)].bg);
+    let find = |y: u16| line(y).split_once(block).map(|(before, _)| buf[(before.chars().count() as u16, y)].fg);
     (0..6).filter_map(find).find(|c| *c != Color::Reset).unwrap()
 }
 
@@ -111,9 +110,13 @@ fn ground(s: &mut Screen, block: &str) -> Color {
 #[test]
 fn the_first_strip_names_the_folder() {
     let mut s = Screen::new("own", false);
-    for width in 40..200 {
+    for width in 24..200 {
         let text = s.show(width, 24);
         let strip = text.lines().nth(1).unwrap();
+        if width < 40 {
+            assert!(!strip.contains("more"), "{width}: {strip}");
+            continue;
+        }
         assert!(strip.contains("other") && strip.contains("scr") && strip.contains("free") && !strip.contains("more"), "{width}: {strip}");
     }
 }
@@ -122,16 +125,16 @@ fn the_first_strip_names_the_folder() {
 #[test]
 fn what_goes_is_red() {
     let mut s = Screen::new("red", false);
-    let (yellow, red) = (Color::Indexed(220), Color::Indexed(160));
-    assert_eq!(ground(&mut s, "big"), yellow);
+    let (here, red) = (Color::Blue, Color::Red);
+    assert_eq!(strip_color(&mut s, "big"), here);
     s.press("d");
-    assert_eq!(ground(&mut s, "big"), red);
+    assert_eq!(strip_color(&mut s, "big"), red);
     let Action::Delete(victims) = s.press("y\n") else { panic!("nothing to delete") };
-    assert_eq!(ground(&mut s, "big"), red, "while it is deleted");
+    assert_eq!(strip_color(&mut s, "big"), red, "while it is deleted");
     s.delete(&victims);
-    assert_eq!(ground(&mut s, "mid"), yellow);
+    assert_eq!(strip_color(&mut s, "mid"), here);
     s.press(" k");
-    assert_eq!(ground(&mut s, "mid"), red, "marked under the cursor");
+    assert_eq!(strip_color(&mut s, "mid"), red, "marked under the cursor");
 }
 
 #[test]
@@ -287,20 +290,19 @@ fn a_question_that_does_not_fit_cannot_be_answered() {
     let mut s = Screen::new("fit", false);
     for simple in [true, false] {
         s.app.show_simple(simple);
-        fits_or_is_not_answered(&mut s, simple);
+        fits_or_is_not_answered(&mut s);
     }
 }
 
-fn fits_or_is_not_answered(s: &mut Screen, simple: bool) {
+fn fits_or_is_not_answered(s: &mut Screen) {
     let (mut answered, mut refused) = (0, 0);
     for (width, height) in (1..=90).step_by(7).flat_map(|w| (1..=30).map(move |h| (w, h))) {
         s.show(width, height);
         s.send(KeyCode::Char('d'));
         let text = s.show(width, height);
         let complete = ["Delete big/?", "Frees", "when emptied", "  no  ", "  trash  ", "  delete  "].iter().all(|w| text.contains(w));
-        // "On disk", "Frees" where it has a column, and the sums below.
-        let sizes = if simple && width >= 52 { 4 } else { 3 };
-        assert_eq!(text.matches(" 600.0 KiB").count(), if complete { sizes } else { 0 }, "{width}x{height}\n{text}");
+        // Its size, and the sums below.
+        assert_eq!(text.matches(" 600.0 KiB").count(), if complete { 3 } else { 0 }, "{width}x{height}\n{text}");
         s.app.key(KeyEvent::from(KeyCode::Char('y')));
         s.show(width, height);
         let action = s.app.key(KeyEvent::from(KeyCode::Enter));
@@ -698,21 +700,91 @@ fn keys_of_the_other_view_say_so() {
     }
 }
 
-#[test]
-fn a_simple_block_is_as_long_as_its_size_and_red_when_it_goes() {
-    let mut s = Screen::new("block", false);
-    s.press("v ");
+/// A row of the simple view, and its bar: a line and a colour for every half cell.
+fn row_and_bar(s: &mut Screen, name: &str) -> (String, Vec<(char, Color)>) {
     let mut t = Terminal::new(TestBackend::new(100, 24)).unwrap();
     t.draw(|f| s.app.draw(f)).unwrap();
     let buf = t.backend().buffer();
-    let painted = |name: &str, colors: &[u8]| {
-        let y = (0..24).find(|y| (0..100).map(|x| buf[(x, *y)].symbol()).collect::<String>().contains(name)).unwrap();
-        (0..100).filter(|x| colors.iter().any(|c| buf[(*x, y)].bg == Color::Indexed(*c))).count()
+    let row = |y: u16| (0..100).map(|x| buf[(x, y)].symbol().to_owned()).collect::<String>();
+    let y = (2..23).find(|y| row(*y).contains(name)).unwrap();
+    let halves = |x: u16| {
+        let (line, n) = match buf[(x, y)].symbol() {
+            "━" => ('━', 2),
+            "╸" => ('━', 1),
+            "╍" => ('╍', 2),
+            "─" => ('─', 2),
+            "╴" => ('─', 1),
+            _ => (' ', 0),
+        };
+        std::iter::repeat_n((line, buf[(x, y)].fg), n)
     };
-    let whole = painted("big/", &[160]);
-    assert!(whole > 50, "{whole}");
-    assert_eq!(painted("mid/", &[220]), (whole as f64 * 80. / 600.).round() as usize);
-    assert_eq!(painted(".hidden", &[250]), (whole as f64 * 50. / 600.).round() as usize);
+    (row(y), (0..100).flat_map(halves).collect())
+}
+
+#[test]
+fn a_simple_bar_is_as_long_as_its_size_and_red_when_it_goes() {
+    let mut s = Screen::new("bar", false);
+    s.press("v ");
+    let mut bar = |name: &str, color: Color| {
+        let (_, bar) = row_and_bar(&mut s, name);
+        assert!(bar.iter().all(|half| *half == ('━', color)), "{name} {bar:?}");
+        bar.len()
+    };
+    let whole = bar("big/", Color::Red);
+    assert!(whole > 80, "{whole}");
+    assert_eq!(bar("mid/", Color::Blue), (whole as f64 * 80. / 600.).round() as usize);
+    assert_eq!(bar(".hidden", Color::Blue), (whole as f64 * 50. / 600.).round() as usize);
+}
+
+/// One item far larger than the rest, at many widths: rows stay together, only the cursor has a
+/// ground, no number is there twice, and what is in the selected folder stands beside the list
+/// where there is room.
+#[test]
+fn the_layout_follows_the_window() {
+    let mut s = Screen::new("wide", false);
+    fs::write(s.root.join("big/huge"), vec![7; 40 << 20]).unwrap();
+    fs::File::open(s.root.join("big/huge")).unwrap().sync_all().unwrap();
+    s.app = App::new(scan(&s.root, &Options::default(), &Progress::default()).unwrap(), false);
+    for (simple, width) in [true, false].into_iter().flat_map(|simple| (40..=300).step_by(13).map(move |w| (simple, w))) {
+        s.app.show_simple(simple);
+        let mut t = Terminal::new(TestBackend::new(width, 50)).unwrap();
+        t.draw(|f| s.app.draw(f)).unwrap();
+        let buf = t.backend().buffer();
+        let row = |y: u16| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>();
+        let first = (2..50).find(|y| row(*y).contains("big/")).unwrap();
+        for (y, name) in (first..).zip(["big/", "mid/", ".hidden", "z"]) {
+            let all = row(y);
+            let list = all.split(['│', '┌', '└']).next().unwrap();
+            assert!(list.contains(&format!(" {name}")), "{name}: {all}");
+            assert!((0..width).all(|x| buf[(x, y)].bg == Color::Reset));
+            let reversed = (0..width).filter(|x| buf[(*x, y)].modifier.contains(Modifier::REVERSED)).count();
+            assert_eq!(reversed, if y == first { name.len() + 2 } else { 0 }, "{all}");
+            assert!(!simple || list.matches("iB").count() == 1, "{all}");
+        }
+        // The frame says whose contents these are.
+        let wide = width >= if simple { 140 } else { 200 };
+        assert_eq!((row(first).contains("┌ big/ ─"), row(first + 1).contains("huge")), (wide, wide), "{simple} {width}");
+    }
+}
+
+/// The screens of a scanned folder at many sizes. The tests of the trash have its own.
+#[test]
+fn no_window_is_too_small_to_draw() {
+    let mut s = Screen::new("sizes", false);
+    for simple in [true, false] {
+        s.app.show_simple(simple);
+        for keys in ["k", "?", "\x1bd", "\x1bG", "?", "\x1bd", "\x1b/z", "\n", "\x1b", "D", "\x1bi", "\x1bf", "\x1bGl"] {
+            s.press(keys);
+            if keys == "\x1bGl" {
+                s.key(KeyCode::Home);
+                s.press("l");
+            }
+            for (width, height) in (1..=300).step_by(9).flat_map(|w| (1..=40).step_by(3).map(move |h| (w, h))) {
+                s.show(width, height);
+            }
+        }
+        s.press("hh");
+    }
 }
 
 /// A scan goes on to other disks. The free space is that of the disk on the screen, and what goes
@@ -784,46 +856,58 @@ fn simple_shades_are_what_comes_back() {
     fs::hard_link(r.join("one/x"), r.join("two/y")).unwrap();
     s.app = App::new(scan(&r, &Options::default(), &Progress::default()).unwrap(), false);
     s.app.show_simple(true);
-    let grounds = |s: &mut Screen, name: &str| {
-        let mut t = Terminal::new(TestBackend::new(100, 24)).unwrap();
-        t.draw(|f| s.app.draw(f)).unwrap();
-        let buf = t.backend().buffer();
-        let row = |y: u16| (0..100).map(|x| buf[(x, y)].symbol().to_owned()).collect::<String>();
-        let y = (2..23).find(|y| row(*y).contains(name)).unwrap();
-        (row(y), (38..99).map(|x| buf[(x, y)].bg).collect::<HashSet<_>>())
-    };
-    let only = |color: u8| HashSet::from([Color::Indexed(color)]);
+    let only = |bar: &[(char, Color)], line: char| !bar.is_empty() && bar.iter().all(|half| half.0 == line);
 
     // All of it stays with the other name.
-    for (name, color) in [("one/", 94), ("two/", 238)] {
-        let (row, ground) = grounds(&mut s, name);
-        assert!(row.contains(" 0 B ") && row.contains(&format!("{name}  shared")), "{row}");
-        assert_eq!(ground, only(color), "{name}");
+    for name in ["one/", "two/"] {
+        let (row, bar) = row_and_bar(&mut s, name);
+        assert!(row.trim_end().ends_with("frees 0 B") && only(&bar, '─'), "{row} {bar:?}");
     }
-    // The selection does not go on behind a block, where its ground would say that data stays.
     s.press("jj");
-    let (row, ground) = grounds(&mut s, "mid/");
-    assert!(!row.contains("shared"));
-    assert_eq!(ground, HashSet::from([Color::Reset, Color::Indexed(220)]));
+    let (row, bar) = row_and_bar(&mut s, "mid/");
+    assert!(!row.contains("frees") && only(&bar, '━'), "{row} {bar:?}");
 
-    // One of two names frees nothing, both free everything. Their rows still say why.
-    s.press("kkd");
-    assert_eq!(grounds(&mut s, "one/  ").1, only(52));
-    s.press("\x1b  d");
+    // One of two names frees nothing, both free everything. Their rows still say what each frees.
+    s.press("kk d");
+    assert!(s.show(100, 24).contains("Frees  0 B"));
+    s.press("\x1b d");
     let text = s.show(100, 24);
-    assert!(text.contains("Frees  900.0 KiB"), "{text}");
-    let (row, ground) = grounds(&mut s, "two/");
-    assert!(row.contains(" 0 B ") && row.contains("two/  shared"), "{row}");
-    assert_eq!(ground, only(88), "it does not stay");
+    assert!(text.contains("Frees  900.0 KiB") && text.matches("frees 0 to 900.0 KiB").count() == 2, "{text}");
     s.press("\x1b");
-    assert_eq!(grounds(&mut s, "two/").1, only(88));
-    // The smallest file has no block of its own length, but a cell that says it is marked.
+    let (row, bar) = row_and_bar(&mut s, "two/");
+    assert!(row.contains("frees 0 to 900.0 KiB") && only(&bar, '╍'), "it does not stay: {row} {bar:?}");
+    // The smallest file is too small for a bar, and still says that it is marked.
     s.press("\x1b");
     s.key(KeyCode::End);
     s.press(" ");
-    let (row, ground) = grounds(&mut s, "z ");
+    let (row, _) = row_and_bar(&mut s, " z ");
     assert!(row.starts_with('*'), "{row}");
-    assert_eq!(ground, only(160).into_iter().chain([Color::Reset]).collect());
+}
+
+/// Notes get shorter in a narrow window. They never go, neither in the list nor in the question.
+#[test]
+fn a_note_is_there_at_every_width() {
+    let mut s = Screen::new("notes", false);
+    let r = s.root.clone();
+    for (name, kib) in [("held", 200), ("plain", 300)] {
+        fs::write(r.join(name), vec![7; kib << 10]).unwrap();
+        fs::File::open(r.join(name)).unwrap().sync_all().unwrap();
+    }
+    fs::hard_link(r.join("held"), r.join("mid/other")).unwrap();
+    s.app = App::new(scan(&r, &Options::default(), &Progress::default()).unwrap(), false);
+    s.app.show_simple(true);
+    while s.app.tree.name(s.app.selected().unwrap()) != "held" {
+        s.press("j");
+    }
+    s.press("  d");
+    for asked in [true, false] {
+        for width in 40..=130 {
+            let text = s.show(width, 30);
+            let row = text.lines().find(|l| l.contains("KiB  held")).unwrap_or_else(|| panic!("{width}\n{text}"));
+            assert_eq!(row.matches(" 0 B").count(), 1, "{asked} {width}: {row}");
+        }
+        s.press("\x1b");
+    }
 }
 
 /// With several items, each row knows what is locked in it and what stays with files outside.
@@ -854,11 +938,10 @@ fn every_row_of_the_question_is_true() {
     let buf = t.backend().buffer();
     let row = |y: u16| (0..100).map(|x| buf[(x, y)].symbol().to_owned()).collect::<String>();
     let rows: String = (0..40).map(|y| row(y) + "\n").collect();
-    // Comes back, may come back with the others, stays.
-    for (name, frees, color) in [("copy-1", " 0 B ", 88), ("copy-2", " 0 B ", 88), ("kept-1", " 0 B ", 52), ("lock/", " 0 B ", 52), ("free", " 600.0 KiB ", 160)] {
-        let y = (4..40).find(|y| row(*y).contains(&format!(" {name}"))).unwrap_or_else(|| panic!("{name}\n{rows}"));
-        assert!(row(y)[13..].contains(frees), "{name}\n{rows}");
-        assert_eq!(buf[(38, y)].bg, Color::Indexed(color), "{name}\n{rows}");
+    // What differs from the size is said.
+    for (name, frees) in [("copy-1", "frees 0 to 900.0 KiB"), ("copy-2", "frees 0 to 900.0 KiB"), ("kept-1", "frees 0 B"), ("lock/", "frees 0 B"), ("free", "free")] {
+        let y = (4..40).find(|y| row(*y).contains(&format!(" KiB  {name}"))).unwrap_or_else(|| panic!("{name}\n{rows}"));
+        assert!(row(y).trim_end().ends_with(frees), "{name}\n{rows}");
     }
     assert!(rows.contains("Frees  1.5 MiB") && rows.contains("Stays  800.0 KiB") && rows.contains("Locked 700.0 KiB"), "{rows}");
 }
@@ -1183,6 +1266,48 @@ fn what_could_not_be_moved_back_is_said_and_can_be_undone() {
         s.press("\x1b");
         assert!(matches!(s.press("z"), Action::PutBack(m, _) if m == moved));
         moved[0].put_back().unwrap();
+    }
+}
+
+/// Two of the same name in the trash, one of them shared: when each went is what tells them apart,
+/// so there is no answer without it.
+#[test]
+fn the_question_shows_when_each_of_two_went() {
+    if !common::sandboxed() {
+        return;
+    }
+    let mut s = Screen::new("twins", false);
+    let again = |s: &mut Screen| {
+        s.app.rescanned(0, scan(&s.root, &Options::default(), &Progress::default()).unwrap(), Seen::default());
+        s.key(KeyCode::Home);
+        while s.app.tree.name(s.app.selected().unwrap()) != ".hidden" {
+            s.press("j");
+        }
+        s.throw();
+    };
+    fs::hard_link(s.root.join(".hidden"), s.root.join("mid/kept")).unwrap();
+    again(&mut s);
+    fs::write(s.root.join(".hidden"), vec![7; 90 << 10]).unwrap();
+    fs::File::open(s.root.join(".hidden")).unwrap().sync_all().unwrap();
+    again(&mut s);
+    let notes = s.root.with_extension("data").join("Trash/info");
+    for (note, time) in notes.read_dir().unwrap().zip(["09:14:33", "13:05:33"]) {
+        let text = format!("[Trash Info]\nPath={}\nDeletionDate=2026-12-01T{time}\n", s.root.join(".hidden").display());
+        fs::write(note.unwrap().path(), text).unwrap();
+    }
+    for simple in [true, false] {
+        s.app.show_simple(simple);
+        let mut t = Screen { app: s.trash(), root: PathBuf::from("/nothing"), size: (100, 30) };
+        t.press("*d");
+        let mut asked = 0;
+        for width in 24..=130 {
+            let text = t.show(width, 30);
+            if text.contains("  delete  ") {
+                asked += 1;
+                assert!(text.contains("2026-12-01 09:14") && text.contains("2026-12-01 13:05"), "{width}\n{text}");
+            }
+        }
+        assert!(asked >= 90, "{asked}");
     }
 }
 

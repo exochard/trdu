@@ -41,7 +41,7 @@ pub fn exact(n: u64) -> String {
 
 /// A doubt gets a sign when it is over one percent and could change the number shown.
 pub fn matters(low: u64, high: u64) -> bool {
-    size(low) != size(high) && (high - low) as f64 > high as f64 / 100.0
+    (high - low) as f64 > high as f64 / 100.0 && size(low) != size(high)
 }
 
 /// What a delete gives back, in eleven columns: `≥` when more may follow, `≤` when all of

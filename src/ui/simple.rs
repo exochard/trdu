@@ -1,26 +1,18 @@
-//! The simple view: what takes space, and what a delete of it gives back. Every name stands on
-//! a block as long as its size.
+//! The simple view: what takes space, and what a delete of it gives back. A size, a name, and a
+//! thin bar as long as the size.
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::Color;
 use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Paragraph, Widget, Wrap};
 
-use super::draw::{BOLD, Chosen, Keys, PLAIN, SOFT, TRASH_KEYS, back, right, sized, width, window};
+use super::draw::{BOLD, Chosen, Keys, LINES, PLAIN, SOFT, TRASH_KEYS, back, bar, cursor, halves, right, sized, weight, width, window};
 use super::{App, Dialog, Rest, shelf};
 use crate::delete::Victim;
 use crate::text;
 use crate::tree::{Item, ROOT, Share, Together, flag};
-
-/// Ground and text for data that comes back, that may come back, and that stays.
-type Shades = [Style; 3];
-const fn shade(ground: u8, text: u8) -> Style {
-    Style::new().bg(Color::Indexed(ground)).fg(Color::Indexed(text))
-}
-const REST: Shades = [shade(250, 16), shade(244, 16), shade(238, 252)];
-const HERE: Shades = [shade(220, 16), shade(136, 16), shade(94, 231)];
-const GOES: Shades = [shade(160, 231), shade(88, 231), shade(52, 231)];
 
 const KEYS: Keys = &[
     ("↑  ↓", "move"),
@@ -36,47 +28,44 @@ const KEYS: Keys = &[
     ("v", "advanced"),
     ("q", "quit"),
 ];
-/// The shades from left to right as in a block that is not selected, selected, and marked.
-const SIGNS: [([(&str, Style); 3], &str); 6] = [
-    ([("   ", REST[0]), ("   ", HERE[0]), ("   ", GOES[0])], "comes back"),
-    ([("   ", REST[1]), ("   ", HERE[1]), ("   ", GOES[1])], "may come back"),
-    ([("   ", REST[2]), ("   ", HERE[2]), ("   ", GOES[2])], "stays"),
-    ([("   ", PLAIN), ("   ", HERE[0]), ("   ", PLAIN)], "selected"),
-    ([("*  ", MARK), ("   ", PLAIN), ("   ", GOES[0])], "marked"),
-    ([("≤", PLAIN), ("  ", PLAIN), ("≥     ", PLAIN)], "at most, at least"),
+const SIGNS: [(&str, Color, &str); 5] = [
+    (LINES[0], Color::Blue, "frees"),
+    (LINES[1], Color::Blue, "may free"),
+    (LINES[2], Color::Indexed(245), "stays, shared with other files"),
+    ("*", Color::Red, "marked"),
+    ("≤ ≥", Color::Reset, "at most, at least"),
 ];
-const MARK: Style = BOLD.fg(Color::Red);
 
-/// Where the list is and how it is divided.
-struct Parts {
-    list: Rect,
-    /// Lines from one row to the next.
-    step: u16,
-    frees_width: u16,
-    block: u16,
+/// Where the names start.
+const NAME: u16 = 14;
+
+/// How a row is divided. A width of 0 is a column that is not there.
+struct Columns {
+    name_width: u16,
+    bar: u16,
+    bar_width: u16,
+    note_width: u16,
 }
 
-/// A free line between the rows takes the look of one shape from the blocks, where there is room.
-fn parts(area: Rect, rows: usize) -> Parts {
-    let below = area.y + window_from(area);
-    let step = if area.height >= 28 || (below + 3) as usize + 2 * rows < area.bottom() as usize { 2 } else { 1 };
-    let y = below + step;
-    let list = Rect { y, height: area.bottom().saturating_sub(y + 2), ..area };
-    let (frees_width, block) = columns(area.width);
-    Parts { list, step, frees_width, block }
-}
-
-/// Where "Frees" starts.
-const FREES: u16 = 14;
-
-/// How wide "Frees" is, and where the blocks start.
-fn columns(width: u16) -> (u16, u16) {
-    match width {
-        64.. => (22, 38),
-        52.. => (16, 32),
-        40.. => (11, 26),
-        _ => (0, 14),
+/// The bars start at the same place in every folder without notes.
+fn columns(width: u16, bars: bool, notes: bool) -> Columns {
+    let note_width = match width {
+        80.. if notes => 22,
+        46.. if notes => 17,
+        40.. if notes => 11,
+        _ => 0,
+    };
+    let left = width.saturating_sub(NAME + 1 + if notes { note_width + 2 } else { 0 });
+    if !bars || left < 40 {
+        return Columns { name_width: left, bar: 0, bar_width: 0, note_width };
     }
+    let name_width = (left * 2 / 5).max(24);
+    Columns { name_width, bar: NAME + name_width + 2, bar_width: left - name_width - 2, note_width }
+}
+
+fn list_in(area: Rect) -> Rect {
+    let y = area.y + window_from(area);
+    Rect { y, height: area.bottom().saturating_sub(y + 2), ..area }
 }
 
 /// The first line below the path.
@@ -90,9 +79,8 @@ pub(super) fn window_in(area: Rect) -> Rect {
 }
 
 /// Rows that fit.
-pub(super) fn page(area: Rect, rows: usize) -> usize {
-    let p = parts(area, rows);
-    p.list.height.div_ceil(p.step).max(1) as usize
+pub(super) fn page(area: Rect) -> usize {
+    list_in(area).height.max(1) as usize
 }
 
 fn keys(trash: bool) -> Keys {
@@ -103,29 +91,33 @@ pub(super) fn help_length(trash: bool) -> usize {
     keys(trash).len() + 2 + SIGNS.len()
 }
 
-/// What comes back, as a range if there is room for one.
+/// What comes back, in the longest words there is room for.
 fn frees_in(columns: u16, frees: u64, maybe: u64) -> String {
-    let range = back(frees, maybe);
-    if width(&range) > columns { text::frees(frees, maybe) } else { range }
+    let short = text::frees(frees, maybe);
+    let all = [format!("frees {}", back(frees, maybe)), format!("frees {short}")];
+    all.into_iter().find(|said| width(said) <= columns).unwrap_or(short)
 }
 
-/// Paints the block behind the name of an item. `most` is as long as the row.
-fn block(buf: &mut Buffer, area: Rect, (size, frees, maybe): (u64, u64, u64), most: u64, shades: Shades) {
-    let columns = |v: u64| (v as f64 / most.max(1) as f64 * area.width as f64).round() as u16;
-    let full = columns(size).min(area.width);
-    let (certain, likely) = (columns(frees).min(full), columns(frees + maybe).min(full));
-    for (from, to, style) in [(0, certain, shades[0]), (certain, likely, shades[1]), (likely, full, shades[2])] {
-        buf.set_style(Rect { x: area.x + from, width: to - from, ..area }, style);
+/// Writes a note at the right end of a row, its number as clear as the size.
+fn note(buf: &mut Buffer, row: Rect, y: u16, said: &str) {
+    let area = Rect { width: row.width - 1, ..row };
+    right(buf, area, y, row.x, said, SOFT);
+    let number = said.strip_prefix("frees ").unwrap_or(said);
+    if number.starts_with(|c: char| c.is_ascii_digit() || "≤≥".contains(c)) {
+        right(buf, area, y, row.x, number, PLAIN.fg(Color::Reset));
     }
 }
 
 impl App {
-    pub(super) fn paint_simple(&self, frame: &mut Frame) {
-        let area = frame.area();
+    pub(super) fn paint_simple(&self, frame: &mut Frame, area: Rect) {
         let buf = frame.buffer_mut();
         self.path_line(buf, area);
         match &self.dialog {
-            None => self.simple_rows(buf, &parts(area, self.rows.len())),
+            None => {
+                let list = list_in(self.split(area).0);
+                self.simple_rows(buf, list);
+                self.beside(buf, area, list);
+            }
             Some(Dialog::Help { top, .. }) => help(buf, window_in(area), *top, self.shelf.is_some()),
             Some(Dialog::Confirm { victims, sum, each, choice, trash, rest }) => self.simple_question(buf, window_in(area), (victims, each), sum, (*choice, trash), rest),
             Some(_) => self.dialog(buf, window_in(area)),
@@ -182,92 +174,174 @@ impl App {
         right(buf, area, area.y, x, free, style);
     }
 
-    fn simple_rows(&self, buf: &mut Buffer, p: &Parts) {
-        let list = p.list;
-        let head = |buf: &mut Buffer, end: u16, name: &str| buf.set_string(list.x + end - width(name), list.y - p.step, name, SOFT);
-        head(buf, 12, "On disk");
-        if p.frees_width > 0 {
-            head(buf, FREES + p.frees_width, "Frees");
-        }
+    fn simple_rows(&self, buf: &mut Buffer, list: Rect) {
         if self.rows.is_empty() {
-            buf.set_string(list.x + p.block + 1, list.y, if self.filter.is_empty() { "Empty" } else { "No matches" }, SOFT);
+            buf.set_string(list.x + NAME, list.y, if self.filter.is_empty() { "Empty" } else { "No matches" }, SOFT);
             return;
         }
-        let most = self.rows.iter().map(|i| self.tree.disk(self.tree.entry(*i))).max().unwrap_or(0);
+        let (c, most) = (self.simple_columns(list.width), self.of_rows.0);
         let visible: Vec<(usize, Item)> = self.rows.iter().copied().enumerate().skip(self.top).take(self.page).collect();
-        let room = list.width.saturating_sub(p.block + 3) as usize;
-        let names: Vec<_> = if self.flat {
-            text::keep_apart(&visible.iter().map(|(_, i)| self.path_here(*i)).collect::<Vec<_>>(), room)
+        let paths = if self.flat {
+            text::keep_apart(&visible.iter().map(|(_, i)| self.path_here(*i)).collect::<Vec<_>>(), c.name_width.saturating_sub(1) as usize)
         } else {
-            // A file has no slash after its name.
-            let short = |i: Item| text::keep_both(&self.name_of(i), room + !self.tree.entry(i).is_dir() as usize);
-            visible.iter().map(|(_, i)| short(*i)).collect()
+            Vec::new()
         };
-        let folders = self.folders_at(list.x + p.block + 1, list.right() - 1);
-        for (((n, i), name), y) in visible.into_iter().zip(names).zip((list.y..list.bottom()).step_by(p.step as usize)) {
-            let (e, (frees, maybe)) = (self.tree.entry(i), self.tree.frees(i));
-            let goes = self.marks.contains(&i) || self.goes.contains(&i);
-            let (size, here) = (self.tree.disk(e), n == self.cursor);
-            let strong = if size >= 1 << 30 || here { BOLD } else { PLAIN }.fg(Color::Reset);
-            if goes {
-                buf.set_string(list.x, y, "*", MARK);
-            }
-            sized(buf, list.x + 1, y, 11, &text::disk(size, self.tree.at_most(i)), strong);
-            if p.frees_width > 0 {
-                // What differs from the size stands out.
-                sized(buf, list.x + FREES, y, p.frees_width, &frees_in(p.frees_width, frees, maybe), if frees == size { PLAIN.fg(Color::Reset) } else { strong });
-            }
-            let place = Rect { x: list.x + p.block, y, width: list.width.saturating_sub(p.block + 1), height: 1 };
-            let slash = if e.is_dir() { "/" } else { "" };
-            let style = if e.is_dir() || here || goes { BOLD } else { PLAIN };
-            let (x, _) = buf.set_stringn(place.x + 1, y, format!("{name}{slash}"), room + 1, style);
-            let x = self.was_in(buf, (x + 2, folders), y, place.right(), i, true);
-            self.remark(buf, place, x, i);
-            if here {
-                // The selection is dark on every terminal, so its text has to be light. It ends
-                // where the block starts, because this shade says "stays" there.
-                for x in list.left()..place.left() {
-                    let cell = &mut buf[(x, y)];
-                    cell.bg = Color::Indexed(238);
-                    cell.fg = match cell.fg {
-                        Color::Reset => Color::Indexed(255),
-                        Color::Indexed(245) => Color::Indexed(250),
-                        other => other,
-                    };
-                }
-            }
-            let maybe = maybe.max(self.with_all.get(&i).map_or(0, |all| all.saturating_sub(frees)));
-            block(buf, place, (size, frees, maybe), most, if goes { GOES } else if here { HERE } else { REST });
-            if (goes || here) && size < most / place.width.max(1) as u64 {
-                let part = if frees >= size / 2 { 0 } else if frees + maybe >= size / 2 { 1 } else { 2 };
-                buf.set_style(Rect { width: 1, ..place }, if goes { GOES[part] } else { HERE[part] });
-            }
+        let end = list.x + NAME + c.name_width;
+        let folders = self.folders_at(list.x + NAME, end);
+        for (at, ((n, i), y)) in visible.into_iter().zip(list.y..list.bottom()).enumerate() {
+            let name = paths.get(at).cloned().unwrap_or_else(|| self.short_name(i, self.name_room(i, &c, most)));
+            let x = self.simple_row(buf, Rect { y, height: 1, ..list }, (i, &name), &c, most, n == self.cursor);
+            self.was_in(buf, (x + 2, folders), y, end, i, true);
         }
     }
 
-    /// Why an item frees less than its size, or has none, if there is room for that.
-    fn remark(&self, buf: &mut Buffer, place: Rect, x: u16, i: Item) {
-        let (e, (frees, maybe)) = (self.tree.entry(i), self.tree.frees(i));
-        let note = match () {
-            _ if e.has(flag::SKIPPED) => "other mount",
-            _ if e.has(flag::UNREADABLE) => "unreadable",
-            _ if text::matters(frees + maybe, self.tree.disk(e)) => "shared",
-            _ => "",
+    /// Returns where its name ends.
+    fn simple_row(&self, buf: &mut Buffer, row: Rect, (i, name): (Item, &str), c: &Columns, most: u64, here: bool) -> u16 {
+        let (e, y, (frees, maybe)) = (self.tree.entry(i), row.y, self.frees_here(i));
+        let goes = self.marks.contains(&i) || self.goes.contains(&i);
+        let size = self.tree.disk(e);
+        if goes {
+            buf.set_string(row.x, y, "*", BOLD.fg(Color::Red));
+        }
+        sized(buf, row.x + 1, y, 11, &text::disk(size, self.tree.at_most(i)), weight(size));
+        bar(buf, (row.x + c.bar, y), c.bar_width, (size, frees, maybe), most, if goes { Color::Red } else { Color::Blue });
+        let style = if e.is_dir() { BOLD } else { PLAIN };
+        let style = if goes { style.fg(Color::Red) } else { style };
+        let slash = if e.is_dir() { "/" } else { "" };
+        let (x, _) = buf.set_stringn(row.x + NAME, y, format!("{name}{slash}"), (row.width - NAME) as usize, style);
+        note(buf, row, y, &self.remark(i, (frees, maybe), c.note_width));
+        if here {
+            cursor(buf, y, (row.x + NAME, x), goes);
+        }
+        x
+    }
+
+    /// In a wide window, a frame with what is in the selected folder, the largest first, or with what
+    /// a file is. It steps back behind the list, and its title is the name under the cursor.
+    pub(super) fn beside(&self, buf: &mut Buffer, area: Rect, list: Rect) {
+        let (Some(pane), Some(i)) = (self.split(area).1, self.selected()) else { return };
+        let frame = Rect { y: list.y, height: list.height, ..pane };
+        if frame.height < 4 {
+            return;
+        }
+        Block::bordered().border_style(SOFT).render(frame, buf);
+        let e = self.tree.entry(i);
+        let slash = if e.is_dir() { "/" } else { "" };
+        let shown = |i: Item| {
+            let size = self.size(self.tree.entry(i));
+            if self.apparent && !self.simple { text::size(size) } else { text::disk(size, self.tree.at_most(i)) }
         };
-        if x + width(note) <= place.right() {
-            buf.set_string(x, place.y, note, SOFT);
+        let size = format!(" {} ", shown(i));
+        let room = (frame.width - 8).saturating_sub(width(&size)) as usize;
+        let title = format!(" {}{slash} ", text::keep_both(&self.name_of(i), room));
+        buf.set_string(frame.x + 1, frame.y, title, BOLD.fg(if self.marks.contains(&i) || self.goes.contains(&i) { Color::Red } else { Color::Blue }));
+        right(buf, Rect { width: frame.width - 2, ..frame }, frame.y, frame.x, &size, SOFT);
+
+        let inner = Rect { x: frame.x + 2, y: frame.y + 1, width: frame.width - 4, height: frame.height - 2 };
+        if !e.is_dir() {
+            let label = |name: &str, value: String| Line::from(vec![Span::styled(format!("{name:<13}  "), SOFT), Span::raw(value)]);
+            // The name is in the title, and the folder in the first line of the screen.
+            let lines: Vec<Line> = self.details(i, inner.width as usize, label).into_iter().skip(2).collect();
+            Paragraph::new(lines).wrap(Wrap { trim: false }).render(inner, buf);
+            return;
+        }
+        let errors = self.tree.dirs[e.dir as usize].totals.errors;
+        if errors > 0 {
+            let said = format!(" {} unreadable ", text::count(errors as u64));
+            right(buf, Rect { width: frame.width - 2, ..frame }, frame.bottom() - 1, frame.x, &said, SOFT);
+        }
+        let hidden = |i: Item| !self.show_hidden && !self.simple && self.tree.name(i).as_encoded_bytes().starts_with(b".");
+        let mut inside: Vec<(u64, Item)> = self.tree.children(e.dir).filter(|(i, _)| !hidden(*i)).map(|(i, e)| (self.size(e), i)).collect();
+        if inside.is_empty() {
+            if errors == 0 {
+                buf.set_string(inner.x, inner.y, "Empty", SOFT);
+            }
+            return;
+        }
+        let (all, room) = (inside.len(), inner.height as usize);
+        let by_size = |a: &(u64, Item), b: &(u64, Item)| b.0.cmp(&a.0).then(a.1.at.cmp(&b.1.at));
+        if all > room {
+            inside.select_nth_unstable_by(room, by_size);
+            inside.truncate(room);
+        }
+        inside.sort_unstable_by(by_size);
+        if all > room {
+            // One line says how many more there are.
+            inside.truncate(room - 1);
+            let more = format!("{} more", text::count((all - inside.len()) as u64));
+            buf.set_string(inner.x + 13, inner.bottom() - 1, more, SOFT);
+        }
+        for ((_, i), y) in inside.into_iter().zip(inner.y..) {
+            let slash = if self.tree.entry(i).is_dir() { "/" } else { "" };
+            let name = text::keep_both(&text::name(self.tree.name(i)), inner.width as usize - 13 - slash.len());
+            sized(buf, inner.x, y, 11, &shown(i), SOFT);
+            buf.set_string(inner.x + 13, y, format!("{name}{slash}"), SOFT);
         }
     }
 
-    /// The question of the other view, with the names on blocks. Everything it has to say is
+    /// What it frees, and what may follow because all that share it are marked.
+    fn frees_here(&self, i: Item) -> (u64, u64) {
+        let (frees, maybe) = self.tree.frees(i);
+        (frees, maybe.max(self.with_all.get(&i).map_or(0, |all| all.saturating_sub(frees))))
+    }
+
+    /// In the trash the folders have the place of the bars.
+    fn simple_columns(&self, width: u16) -> Columns {
+        // There the folder and the date come first.
+        let notes = self.of_rows.1 && (self.shelf.is_none() || width >= 64);
+        columns(width, self.shelf.is_none(), notes)
+    }
+
+    /// A long name goes on where there is no bar.
+    fn name_room(&self, i: Item, c: &Columns, most: u64) -> u16 {
+        if self.flat || halves(self.tree.disk(self.tree.entry(i)), most, c.bar_width) > 0 {
+            return c.name_width;
+        }
+        let bar = if c.bar_width > 0 { c.bar_width + 2 } else { 0 };
+        let note = if c.note_width > 0 && !self.has_remark(i, self.frees_here(i)) { c.note_width + 2 } else { 0 };
+        c.name_width + bar + note
+    }
+
+    fn whole_name(&self, i: Item) -> String {
+        if self.shelf.is_some() { self.name_of(i) } else { self.path_here(i) }
+    }
+
+    /// Did the row have to shorten the name?
+    fn is_short(&self, i: Item, width: u16) -> bool {
+        let room = self.name_room(i, &self.simple_columns(width), self.of_rows.0);
+        text::width(&self.whole_name(i)) + (self.flat || self.tree.entry(i).is_dir()) as usize > room as usize
+    }
+
+    /// The name without its slash, as far as there is room for both.
+    fn short_name(&self, i: Item, room: u16) -> String {
+        text::keep_both(&self.name_of(i), (room as usize).saturating_sub(self.tree.entry(i).is_dir() as usize))
+    }
+
+    pub(super) fn has_remark(&self, i: Item, (frees, _): (u64, u64)) -> bool {
+        let e = self.tree.entry(i);
+        e.has(flag::SKIPPED) || e.has(flag::UNREADABLE) || text::matters(frees, self.tree.disk(e))
+    }
+
+    /// What an item frees where that is not its size, or why it has none.
+    fn remark(&self, i: Item, (frees, maybe): (u64, u64), columns: u16) -> String {
+        let e = self.tree.entry(i);
+        match () {
+            _ if columns == 0 || !self.has_remark(i, (frees, maybe)) => String::new(),
+            _ if e.has(flag::SKIPPED) => "other mount".into(),
+            _ if e.has(flag::UNREADABLE) => "unreadable".into(),
+            _ => frees_in(columns, frees, maybe),
+        }
+    }
+
+    /// The question of the other view, with a list like the one here. Everything it has to say is
     /// here too, and an answer counts only while all of that is on the screen.
     fn simple_question(&self, buf: &mut Buffer, area: Rect, (victims, each): (&[Victim], &[Share]), sum: &Together, choice: Chosen, rest: &Rest) {
         let from = self.names_from(victims);
         let name = |v: &Victim| self.asked_name(v, from);
-        // Names matter more than what each of them frees.
-        let (frees_width, block_at) = if area.width >= 52 { columns(area.width) } else { (0, 14) };
-        let place = Rect { x: area.x + block_at, width: area.width.saturating_sub(block_at + 1), height: 1, ..area };
-        let room = place.width.saturating_sub(2).max(1) as usize;
+        // Of a single item the lines below say it.
+        let remarks = |columns| victims.iter().zip(each).map(move |(v, share)| self.remark(v.item, (share.frees, share.maybe.max(share.with_all.saturating_sub(share.frees))), if victims.len() > 1 { columns } else { 0 }));
+        let c = columns(area.width, false, remarks(22).any(|remark| !remark.is_empty()));
+        let room = c.name_width.max(1) as usize;
         let columns = area.width.saturating_sub(2);
         let end = self.answer(sum, rest, choice, columns as usize);
         let folder = self.long_path(columns).map_or(Vec::new(), |path| [text::wrap(&path, columns.max(1) as usize), vec![String::new()]].concat());
@@ -279,16 +353,15 @@ impl App {
         let all: usize = names.iter().map(Vec::len).sum();
         // One line says how many more there are.
         let shown = if all > free { text::fitting_in(&names, free.saturating_sub(1)) } else { names.len() };
-        if shown == 0 || area.width < 40 {
+        // A note is only beside the first line of a name.
+        let rest_room = area.width.saturating_sub(NAME + 1) as usize;
+        let fits = names[..shown].iter().all(|name| name.iter().enumerate().all(|(n, part)| text::width(part) <= if n == 0 { room } else { rest_room }));
+        if shown == 0 || area.width < 40 || !fits {
             window(buf, area, "Delete", "Esc cancel", Color::Red, vec![Line::raw("Window too small")]);
             return;
         }
-        // Lines from one name to the next, as in the list.
-        let gap = (all < free && all + shown <= free + 1) as usize;
         let left = victims.len() - shown;
-        let taken = names[..shown].iter().map(Vec::len).sum::<usize>() + (shown - 1) * gap + (left > 0) as usize;
-        // The names of the columns are on the free line, or have lines of their own.
-        let head = if taken + 2 <= free { 2 } else { 0 };
+        let taken = names[..shown].iter().map(Vec::len).sum::<usize>() + (left > 0) as usize;
         let title = match victims {
             _ if self.shelf.is_some() => self.asked_in_trash(victims).unwrap_or_default(),
             [one] if text::width(&name(one).0) + 21 <= area.width as usize => format!("Delete {}?", name(one).0),
@@ -297,40 +370,25 @@ impl App {
         };
         let top = folder.len() as u16;
         let folder = folder.into_iter().map(|part| Line::styled(part, SOFT));
-        window(buf, area, &title, "Esc cancel", Color::Red, folder.chain(std::iter::repeat_n(Line::default(), head + taken + 1)).chain(end).collect());
-        let mut y = area.y + 1 + top + head as u16 / 2;
-        buf.set_string(area.x + 12 - width("On disk"), y, "On disk", SOFT);
-        if frees_width > 0 {
-            buf.set_string(area.x + FREES + frees_width - width("Frees"), y, "Frees", SOFT);
-        }
-
-        // The largest is first.
-        let most = self.tree.disk(self.tree.entry(victims[0].item));
-        y = area.y + 2 + top + head as u16;
-        for ((v, share), name) in victims.iter().zip(each).zip(&names).take(shown) {
+        window(buf, area, &title, "Esc cancel", Color::Red, folder.chain(std::iter::repeat_n(Line::default(), taken + 1)).chain(end).collect());
+        let mut y = area.y + 2 + top;
+        for ((v, remark), name) in victims.iter().zip(remarks(c.note_width)).zip(&names).take(shown) {
             let size = self.tree.disk(self.tree.entry(v.item));
-            sized(buf, area.x + 1, y, 11, &text::disk(size, self.tree.at_most(v.item)), PLAIN.fg(Color::Reset));
-            if frees_width > 0 {
-                sized(buf, area.x + FREES, y, frees_width, &frees_in(frees_width, share.frees, share.maybe), PLAIN.fg(Color::Reset));
-            }
+            sized(buf, area.x + 1, y, 11, &text::disk(size, self.tree.at_most(v.item)), weight(size));
+            note(buf, area, y, &remark);
             for part in name {
-                let place = Rect { y, ..place };
-                let (x, _) = buf.set_stringn(place.x + 1, y, part, room, BOLD);
-                if name.len() == 1 {
-                    self.remark(buf, place, x + 2, v.item);
-                }
-                block(buf, place, (size, share.frees, share.with_all.saturating_sub(share.frees)), most, GOES);
+                buf.set_stringn(area.x + NAME, y, part, rest_room, if self.tree.entry(v.item).is_dir() { BOLD } else { PLAIN });
                 y += 1;
             }
-            y += gap as u16;
         }
         if left > 0 {
-            buf.set_string(place.x + 1, y, format!("and {} more", text::exact(left as u64)), PLAIN);
+            buf.set_string(area.x + NAME, y, format!("and {} more", text::exact(left as u64)), PLAIN);
         }
         self.asked.set(true);
     }
 
     fn simple_footer(&self, buf: &mut Buffer, area: Rect) {
+        let list = self.split(area).0.width;
         let (y, area) = (area.bottom() - 1, Rect { x: area.x + 1, width: area.width - 2, ..area });
         if self.typing {
             return self.typed(buf, area, y);
@@ -342,6 +400,8 @@ impl App {
         let (said, style) = match &self.message {
             Some(m) => (self.said(m, area.width as usize), BOLD),
             None if !self.marks.is_empty() && !self.moves => (format!("{} marked, frees {}", text::count(self.marks.len() as u64), back(self.marked.frees, self.marked.maybe)), PLAIN),
+            // The whole name, where the row had no room for it.
+            None if self.selected().is_some_and(|i| self.is_short(i, list)) => (self.selected().map_or(String::new(), |i| text::keep_both(&self.whole_name(i), area.width as usize)), SOFT),
             None if errors > 0 => (format!("{} unreadable", text::count(errors)), SOFT),
             None if self.shelf.is_some() => (self.place().unwrap_or_default(), SOFT),
             None => (String::new(), SOFT),
@@ -367,7 +427,7 @@ fn help(buf: &mut Buffer, area: Rect, top: usize, trash: bool) {
         Line::from_iter(key.into_iter().chain([Span::raw(" ".repeat(pad)), Span::raw(what)]))
     };
     let keys = keys(trash).iter().map(|(key, what)| line(vec![Span::styled(*key, BOLD)], what));
-    let signs = SIGNS.iter().map(|(parts, what)| line(parts.iter().map(|(s, style)| Span::styled(*s, *style)).collect(), what));
+    let signs = SIGNS.iter().map(|(sign, color, what)| line(vec![Span::styled(if LINES.contains(sign) { sign.repeat(3) } else { sign.to_string() }, PLAIN.fg(*color))], what));
     let lines = keys.chain([Line::default(), Line::styled("Signs", BOLD)]).chain(signs).skip(top).collect();
     let corner = if help_length(trash) + 2 > area.height as usize { "↑ ↓ scroll  Esc close" } else { "Esc close" };
     window(buf, area, "Keys", corner, Color::Reset, lines);
